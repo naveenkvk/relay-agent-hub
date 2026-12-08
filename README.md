@@ -10,6 +10,7 @@ Relay is a self-hosted hub that lets one orchestrator agent hand work to other a
 | [Product Requirements (PRD)](docs/PRD.md) | Architecture, agent connection model, functional requirements, MCP/REST/webhook spec, data model, security, deployment, milestones | You are building or reviewing Relay |
 | [Analysis](docs/ANALYSIS.md) | Claim-by-claim verification of the plan's load-bearing assumptions, with sources and corrections | You want to know which assumptions are proven, corrected or still open |
 | [Spike Runbook](docs/SPIKE.md) | Slice 0: what the spike proves, owner setup steps, per-agent connect instructions and setup messages, Phase 0 gate checklist | You are running the Phase 0 spike |
+| [Feature Wishlist](docs/WISHLIST.md) | Ideas beyond v1 that are not in scope yet, each marked with how much of it the PRD already covers | You are deciding what to build after v1 |
 
 ## At a glance
 
