@@ -8,6 +8,7 @@ Relay is a self-hosted hub that lets one orchestrator agent hand work to other a
 | --- | --- | --- |
 | [Intent](docs/INTENT.md) | Problem, vision, design principles, goals and non-goals, success metrics, users and scenarios | You want to know *why* Relay exists and what "done" looks like |
 | [Product Requirements (PRD)](docs/PRD.md) | Architecture, agent connection model, functional requirements, MCP/REST/webhook spec, data model, security, deployment, milestones | You are building or reviewing Relay |
+| [Analysis](docs/ANALYSIS.md) | Claim-by-claim verification of the plan's load-bearing assumptions, with sources and corrections | You want to know which assumptions are proven, corrected or still open |
 
 ## At a glance
 

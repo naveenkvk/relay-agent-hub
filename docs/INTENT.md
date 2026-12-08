@@ -64,6 +64,8 @@ Version 1 succeeds when the owner can state one goal to Muse and watch it finish
 | Knowledge proposals merged without owner edits | 80% or more |
 | Unauthorized or unapproved consequential actions | 0 |
 
+Agent availability is gated on the Phase 0 feasibility spike in the PRD: which agents can actually check in, at what cadence, and with what plan limits is verified claim by claim in the [Analysis](ANALYSIS.md) — notably Dots' write access depends on its ChatGPT plan, and Duet's check-in cadence is Duet's own, not a setting.
+
 ## Users and primary scenarios
 
 Relay has one human user, the owner, and many agent users, each with a role the owner assigns.

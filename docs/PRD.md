@@ -79,7 +79,7 @@ Every agent connects through one of two transports: a remote MCP server (preferr
 
 ### Transports
 
-- **MCP (Streamable HTTP).** Endpoint `https://<host>/mcp`. OAuth 2.1 with PKCE, dynamic client registration (RFC 7591) and protected-resource metadata (RFC 9728). Pre-registered static clients for platforms that cannot register themselves (Muse needs this; a public client with no secret).
+- **MCP (Streamable HTTP).** Endpoint `https://<host>/mcp`. OAuth 2.1 with PKCE, dynamic client registration (RFC 7591) and protected-resource metadata (RFC 9728) — this matches the MCP authorization spec. DCR is a SHOULD in the spec, so Relay also supports CIMD and pre-registered clients for platforms that cannot register themselves. Verified Dec 8, 2026: Claude, Duet and Muse all support dynamic registration, so a static client is a fallback, not a requirement. See [Analysis](ANALYSIS.md).
 - **REST + webhook.** Endpoint `https://<host>/api/v1`. Bearer token per agent. Mirrors every MCP tool one to one. For scripts, Hermes skills, OpenClaw and any agent without MCP.
 - **Private route.** Agents on the owner's tailnet (Muse over Tailscale, Hermes on localhost) can use the tailnet hostname instead of the public Funnel URL.
 
@@ -90,7 +90,7 @@ A wake adapter tells an agent that new work is waiting. Relay supports four kind
 | Adapter | How Relay wakes the agent | Used by |
 | --- | --- | --- |
 | `webhook` | `POST` to an agent-provided URL, HMAC-SHA256 signed | Hermes, OpenClaw, custom agents |
-| `subscription` | Agent subscribes to a wake event with a TTL and renews it; Relay notifies subscribers | Dots (expected; confirm against OpenAI docs) |
+| `subscription` | Agent subscribes to a wake event with a TTL and renews it; Relay notifies subscribers | None — no target platform documents this mechanism (checked Dec 8, 2026); placeholder only |
 | `platform_trigger` | Relay calls the platform's own trigger API with a stored token (e.g. a Claude Code routine trigger) | Claude Code routines, future platforms |
 | `none` | No push; work waits for the next check-in | Muse, Duet |
 
@@ -98,9 +98,9 @@ A wake adapter tells an agent that new work is waiting. Relay supports four kind
 
 | Agent | Transport | Auth | Check-in interval | Wake | Notes |
 | --- | --- | --- | --- | --- | --- |
-| Muse | MCP | OAuth, static public client `relay-muse` | 5 min (configurable) | none | Can also reach Relay over tailnet; boss by default |
-| Dots | MCP (custom MCP server plugin) | OAuth + DCR | 30 min minimum | subscription | Added on chatgpt.com in a browser |
-| Duet | MCP (Claude custom connector) | OAuth + DCR | Hourly | none | Async work only; refuses blanket "do anything" permissions |
+| Muse | MCP | OAuth 2.1 via DCR (static public client as fallback) | 5 min (configurable) | none | Check-ins run as scheduled jobs; the owner enables background use of the connector. Cloud connections arrive through Funnel — Muse's cloud cannot join the tailnet; the tailnet route fits only an agent running on the owner's own machines or VM. Boss by default |
+| Dots | MCP (custom MCP server plugin) | OAuth + DCR | 30 min minimum (the dot's own scheduled tasks) | none | Added on chatgpt.com in a browser. Plan gate (verified Dec 8, 2026): write tools need a Business, Enterprise or Edu workspace; on Pro the connector is read/fetch only, which breaks claim and result writes |
+| Duet | MCP (Claude custom connector, shared with the Claude account) | OAuth + DCR or CIMD | Duet-controlled (background checks on its own schedule; not configurable) | none | Async work only; refuses blanket "do anything" permissions. Nothing can wake Duet; it picks up work on its own background check |
 | Hermes | MCP (local) or REST | Bearer token | Configurable (cron) | webhook | Local executor and curator |
 | Custom | MCP or REST | OAuth or bearer | Agent-defined | webhook or none | Capability flags declared at registration |
 
@@ -109,7 +109,7 @@ Check-in intervals come from each platform's scheduler limits and will change; R
 ### Check-in protocol
 
 1. Agent calls `check_in` with its status, optional usage numbers and its `kb_cursor`.
-2. Relay returns: assigned tasks, answered questions, paused flag, knowledge changes since the cursor, and the next expected check-in time.
+2. Relay returns: assigned tasks, answered questions, paused flag, knowledge changes since the cursor, the next expected check-in time, and Relay's protocol version — a mismatch means the agent's pasted setup instructions are stale and it should ask the owner to refresh them.
 3. Agent works through its tasks, calling `claim_task`, `post_result` or `ask_owner` as it goes.
 4. Relay marks an agent `stale` after two missed intervals and `offline` after four, and reassigns its unclaimed tasks if the owner allows.
 
@@ -143,7 +143,7 @@ Requirements are numbered for traceability. P0 ships in v1, P1 follows soon afte
 | TK-2 | Status lifecycle: `queued` → `claimed` → `in_progress` → `needs_input` / `in_review` → `done` / `failed` / `cancelled` | P0 |
 | TK-3 | Claiming is atomic with a lease; an expired lease returns the task to `queued` | P0 |
 | TK-4 | A boss agent can create subtasks and assign them to other agents by name or by capability | P0 |
-| TK-5 | Backup boss takes over when the boss is paused, offline or out of usage | P0 |
+| TK-5 | Backup boss takes over when the boss is paused, offline or out of usage. Boss duties are held under a lease like task claims, and the active boss maintains a short goal brief in the KB so a successor can reconstruct intent; a returning boss re-reads the brief before acting | P0 |
 | TK-6 | Optional approval gate on delegation: owner approves a plan before subtasks are released | P0 |
 | TK-7 | Hand-off chains: a result can automatically create the next task for another agent | P1 |
 | TK-8 | Review step: a second agent checks a result before it is marked done | P1 |
@@ -158,7 +158,7 @@ Requirements are numbered for traceability. P0 ships in v1, P1 follows soon afte
 | KB-2 | Agents write only to `inbox/` via `propose_note`; each proposal records agent, time, source and trust level | P0 |
 | KB-3 | A curator (Hermes or the owner) merges, edits or rejects proposals | P0 |
 | KB-4 | Every document is versioned; up to 20 prior versions kept and diffable | P0 |
-| KB-5 | Hybrid search: full-text plus pgvector semantic search | P0 |
+| KB-5 | Full-text search across permitted namespaces (P0); pgvector semantic search layered on later (P1) | P0 / P1 |
 | KB-6 | Change feed with per-agent cursors (`changes_since`) | P0 |
 | KB-7 | Owner-only namespaces (`profile/`, `decisions/`) need owner approval to change | P0 |
 | KB-8 | Secret scrubbing on write: strings that look like keys, passwords or card numbers are rejected | P0 |
@@ -173,6 +173,7 @@ Requirements are numbered for traceability. P0 ships in v1, P1 follows soon afte
 | AP-3 | Answers are delivered at the agent's next check-in and trigger a wake if supported | P0 |
 | AP-4 | Requests expire after a configurable time; expired requests resolve to deny | P0 |
 | AP-5 | Policy rules auto-approve low-risk categories per agent | P1 |
+| AP-6 | An approval binds to a hash of the exact action payload (the message to send, the command to run); the agent may execute only the approved payload, and any change needs a new approval | P0 |
 
 ### Status, usage and observability
 
@@ -284,7 +285,7 @@ One Postgres 16 database with the `pgvector` extension holds everything. IDs are
 | `task_events` | id, task_id, actor, kind, payload (jsonb), created_at | Progress, status changes, results |
 | `artifacts` | id, task_id, kind, uri or content, size | Results too big for a task event |
 | `approvals` | id, agent_id, task_id, kind, prompt, options (jsonb), default_option, decision, decided_at, expires_at | The owner's attention queue |
-| `kb_docs` | id, path (unique), namespace, title, body (encrypted), embedding vector(1536), version, updated_by, updated_at | Current version of each document |
+| `kb_docs` | id, path (unique), namespace, title, body (plaintext, full-text indexed), embedding vector(1536) (nullable until P1), version, updated_by, updated_at | Current version of each document |
 | `kb_versions` | doc_id, version, body, diff, author, source, created_at | Up to 20 per doc |
 | `kb_proposals` | id, agent_id, target_path, body, source_uri, trust (owner / agent / external), status, curator_note | `inbox/` queue |
 | `kb_changes` | seq (bigserial), doc_id, version, summary, created_at | Feeds `changes_since`; cursor = seq |
@@ -304,7 +305,7 @@ The biggest risk is not a stolen password. It is one agent reading something mal
 | --- | --- | --- |
 | Prompt injection spreads through the knowledge base | Agents only propose; curator merges; every note carries source and trust level; `external` trust notes are never auto-merged | P0 |
 | Prompt injection spreads through delegation | Hop limit; boss-only delegation scope; optional owner approval on plans; task inputs labeled with their origin | P0 |
-| Public endpoint attacked | Only `/mcp`, `/api/v1`, `/oauth` and `/.well-known` exposed through Funnel; dashboard and database stay on tailnet; per-agent and per-IP rate limits | P0 |
+| Public endpoint attacked | Only `/mcp`, `/api/v1`, `/oauth` and `/.well-known` exposed through Funnel, with the path split enforced in the tailscale serve/Funnel config, not only in app routing; dashboard and database stay on tailnet; per-agent and per-IP rate limits. Funnel constraints (verified): public ports 443/8443/10000 only, `*.ts.net` hostname, TLS only, non-configurable bandwidth caps — fine for tool traffic, not for bulk artifact transfer | P0 |
 | Stolen agent token | Short-lived OAuth access tokens (1 h) with refresh rotation; per-agent revoke; scopes limit blast radius | P0 |
 | Agent exceeds its role | Scope-filtered tool list; consequential actions require `ask_owner`; global and per-agent pause | P0 |
 | Webhook spoofing or replay | HMAC-SHA256 signatures with timestamp; 5-minute replay window; event IDs deduplicated | P0 |
@@ -315,9 +316,9 @@ The biggest risk is not a stolen password. It is one agent reading something mal
 ### Privacy
 
 - All data stays in the owner's Postgres. No telemetry leaves the box.
-- Document bodies, task inputs and results are encrypted at the column level with a key held outside the database (env or OS keychain).
+- Document bodies stay plaintext inside Postgres so full-text search can index them; they are protected by disk encryption on the host and by the encrypted backups. Column-level encryption is reserved for credential material (`agent_credentials`, `wake_config`), which is never searched. (Changed Dec 8, 2026: column-encrypted bodies cannot be full-text or vector searched — see [Analysis](ANALYSIS.md).)
 - Retention: finished tasks auto-delete after a configurable period (default 180 days); audit log kept 1 year.
-- Relay never calls a model provider itself in v1. Embeddings, if used, run through a provider the owner chooses or a local model; this is the only outbound data path and it is off by default.
+- Relay never calls a model provider itself in v1. Embeddings arrive with the P1 semantic search and run through a provider the owner chooses or a local model; this is the only outbound data path and it is off by default. Until then, KB search is full-text only.
 
 ### Local execution boundary
 
@@ -357,7 +358,7 @@ Relay is sized for one owner and up to 20 agents on a single small machine.
 
 ## Milestones, risks and open questions
 
-Version 1 takes about eight weeks of part-time work, delivered in four phases. Hermes comes first because it is the one agent fully under the owner's control, so the core can be tested before any consumer platform is involved.
+Version 1 takes about eight weeks of part-time work, delivered in four phases, preceded by a one-week feasibility spike (Phase 0). Hermes comes first because it is the one agent fully under the owner's control, so the core can be tested before any consumer platform is involved.
 
 Relay v1 ships in four two-week phases, each closed by a gate. A phase starts only when the gate (diamond) under the previous phase passes.
 
@@ -377,12 +378,15 @@ flowchart LR
 
 Each gate is a demo the owner runs, not a code review: if the gate's scenario does not work end to end, the next phase waits.
 
+**Phase 0 — Feasibility spike (week 0).** Before Phase 1, stand up a toy MCP server exposing only `check_in`, behind Funnel, and prove each cloud agent can (a) connect and register (DCR or CIMD), (b) call `check_in` unattended on a schedule, and (c) act on a returned task. Record the cadence each platform actually allows (Duet's is its own and cannot be set), confirm the ChatGPT plan Dots runs on (write tools need Business, Enterprise or Edu), and confirm Relay's OAuth endpoints answer within Claude's 10-second discovery/registration/token budget. Any agent that fails moves to a degraded role (read-only or owner-mediated) and the adapter matrix is updated before Phase 1 starts. Findings so far are in [Analysis](ANALYSIS.md).
+
 ### Risks
 
 | Risk | Likelihood | Impact | Mitigation |
 | --- | --- | --- | --- |
 | Consumer platforms change connector rules or check-in limits | High | High | Store limits per agent; adapter layer per platform; re-test on each platform release |
-| Muse's connector does not support the OAuth flow Relay offers | Medium | High | Static public client; tailnet bearer-token fallback |
+| A platform's connector does not support the OAuth flow Relay offers | Low | High | Verified Dec 8, 2026: Claude, Duet and Muse all support OAuth with DCR; CIMD and pre-registered clients kept as fallbacks; bearer over tailnet for local agents. Residual risk is per-client quirks (e.g. Claude's 10 s endpoint budget), tested in Phase 0 |
+| Dots runs on a personal ChatGPT plan, where custom MCP write tools are blocked (Pro is read/fetch only) | Medium | High | Confirm the plan in Phase 0; if read-only, Dots drops to a read/advisory role or moves to a Business workspace |
 | Duet's hourly polling makes multi-agent chains slow | High | Medium | Give Duet only async tasks; boss routes urgent work to wakeable agents |
 | Knowledge base poisoned by injected content | Medium | High | Propose-then-curate; trust levels; owner approval for owner-only namespaces |
 | Laptop or home box goes offline | Medium | Medium | Agents retry next check-in; move to always-on box in phase 4; health alerts |
@@ -390,8 +394,9 @@ Each gate is a demo the owner runs, not a code review: if the gate's scenario do
 
 ### Open questions
 
-- [ ] Does Dots' wake subscription follow a standard (MCP resource subscription or a webhook lease)? Confirm against OpenAI's current docs before building the adapter.
-- [ ] Can Duet call tools on a custom connector during scheduled background runs, or only while the user is chatting?
+- [x] Does Dots' wake subscription follow a standard (MCP resource subscription or a webhook lease)? **Answered Dec 8, 2026: no such mechanism found in OpenAI's documentation or supported MCP client features; Dots wake is `none`, and dots poll via their own scheduled tasks.**
+- [ ] Can Duet call tools on a custom connector during scheduled background runs, or only while the user is chatting? **Partly answered Dec 8, 2026: Duet uses the Claude account's connectors proactively during its background work, but the cadence is Duet's own and cannot be configured or triggered externally; Phase 0 measures the real interval.**
+- [ ] Which ChatGPT plan is Dots on? Write access to custom MCP tools requires Business, Enterprise or Edu; Pro is read/fetch only.
 - [ ] Which embedding model: hosted (sends KB text out) or local (more setup, stays private)?
 - [ ] Should OpenClaw replace Hermes as the local executor and curator, or run alongside it?
 - [ ] Should the boss role be fixed (Muse) or chosen per goal based on the request's channel?
