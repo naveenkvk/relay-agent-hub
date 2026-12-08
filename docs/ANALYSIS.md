@@ -120,3 +120,23 @@ Two, for the record:
 - ChatGPT dots: always-on agents, shared plugin permissions, scheduled tasks — https://storeseo.com/agent/chatgpt-dots
 - Tailscale Funnel limits (ports, `*.ts.net`, TLS, bandwidth) — https://www.ssdnodes.com/learn/tailscale-funnel-limits-and-ports
 - PostgreSQL full-text search on encrypted data — https://exchangetuts.com/how-do-you-do-a-postgresql-fulltext-search-on-encoded-or-encrypted-data-1641313563937128
+
+## Addendum — Dec 8, 2026: the owner's plans and the $0 rule
+
+Later on Dec 8, 2026 the owner stated his plans and a hard constraint: **ChatGPT Plus ($20/mo) and Claude Pro ($20/mo), and no cost beyond those two subscriptions.** Checked the same day:
+
+- **Dots is included in Plus.** OpenAI opened dots to Plus worldwide on Dec 2, 2026 at no extra cost (one dot, Plus usage limits, gradual rollout). No upgrade is needed for Dots to exist.
+- **But on Plus, custom MCP is read/fetch-only.** OpenAI's help center restricts write-capable custom MCP connectors to Business, Enterprise and Edu workspaces; Plus and Pro get read/fetch only. Some third-party guides claim Developer Mode unlocks writes on Plus, and OpenAI's own pages disagree with each other — so Phase 0 includes a five-minute test on the owner's own account. Planning assumption: read-only. Consequence: Dots can `check_in`, read its tasks and search the KB (Relay will annotate those tools `readOnlyHint` so ChatGPT offers Dots exactly the read set), but it cannot claim tasks, post results, ask the owner, or create tasks — so **the backup-boss role cannot route through Dots under this constraint**. Dots' working role becomes read-only participant: it reads Relay state, does its work inside ChatGPT, and reports to the owner there; the boss (or the owner) writes results back into Relay.
+- **Tailscale is free for this.** The Personal plan is $0 ("free forever"): up to 6 users, unlimited user devices, 50 tagged resources, and Funnel included on every plan. It is for non-commercial use; a tailnet under a personal account qualifies. Relay needs one user and a handful of devices.
+- **Everything else in the design can be $0:** hosting on the owner's own laptop or home box (no VPS), the `*.ts.net` name (no domain purchase), the open-source stack (NestJS, Postgres, pg-boss), Web Push, and Muse on its existing allowance. Two watch-items: backups must go to storage the owner already has or a free tier, not paid object storage; and P1 embeddings should use a local model, not a hosted API.
+
+Total incremental cost of Relay as amended: **$0**. The constraint's only real casualty is Dots' write access, recorded above. The PRD has been amended in the same commit: the Dots matrix row and risk now treat read-only as the confirmed planning assumption, the plan open question is marked answered, and the deployment section carries the cost constraint.
+
+Addendum sources:
+
+- Dots included in Plus from Dec 2, 2026 — https://www.digitaltrends.com/computing/chatgpt-plus-just-got-the-ai-agent-that-used-to-need-a-100-pro-plan/
+- Dots plan availability and limits (OpenAI-sourced explainer) — https://stacktr.ee/blog/what-are-chatgpt-dots
+- OpenAI setup guidance: Plus/Pro custom MCP is read/fetch-only; writes need Business/Enterprise/Edu — https://help.boomi.com/docs/Atomsphere/Platform/Connect_chatgpt_setup
+- OpenAI's pages disagree on Plus MCP rights; help center is the stricter source — https://fastero.com/blog/chatgpt-mcp
+- Tailscale pricing (Personal $0, checked Dec 8, 2026) — https://www.ssdnodes.com/learn/tailscale-pricing-explained
+- Tailscale free plan details, Funnel on all plans — https://everpod.ai/guides/tailscale-pricing

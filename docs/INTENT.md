@@ -76,7 +76,7 @@ Relay has one human user, the owner, and many agent users, each with a role the 
 | --- | --- | --- |
 | Owner | Sets goals, approves actions, curates knowledge, pauses agents | n/a |
 | Muse | Boss: splits goals and delegates; personal tasks (shopping, travel, payments) | Yes, over Tailscale |
-| Dots | Backup boss; work tasks (code, docs, Slack/Teams) | Yes, via ChatGPT desktop app |
+| Dots | Backup boss (blocked on the owner's Plus plan: its Relay connector is read-only — see Analysis addendum); work tasks (code, docs, Slack/Teams) | Yes, via ChatGPT desktop app |
 | Duet | Inbox and calendar triage, briefs, follow-ups (async only) | No |
 | Hermes | Local executor: scripts, cron, files; knowledge curator | Runs on them |
 | Custom agent | Any role the owner grants (e.g. OpenClaw) | Depends on agent |
