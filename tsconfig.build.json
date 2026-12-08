@@ -1,0 +1,1 @@
+{"compilerOptions":{"rootDir":"src","types":["node"]},"exclude":["test"],"extends":"./tsconfig.json","include":["src"]}

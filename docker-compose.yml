@@ -1,0 +1,16 @@
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_FILE: /data/relay.json
+    ports:
+      # Localhost only — Tailscale Serve/Funnel proxy to it. Do not publish
+      # this port on your router or LAN firewall.
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - relay-data:/data
+
+volumes:
+  relay-data:
