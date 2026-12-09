@@ -16,3 +16,31 @@ Ideas that would build on Relay's core once v1 works. **None of these are in sco
 | 8 | **Budget and usage caps** | A spend and token limit per agent per day, with Relay pausing that agent's work when it hits its cap. | Partly: ST-3 records usage remaining and TK-5 fails over when the boss is out of usage. Owner-set caps that pause work are new. |
 | 9 | **Health checks and failover** | If an agent is down or stuck, Relay reroutes the task and tells the owner once. | Mostly: the check-in protocol marks agents `stale` and `offline` and reassigns unclaimed tasks, TK-3 returns tasks with expired leases, TK-5 covers boss failover and NT-1 alerts on stale agents. Detecting an agent that is stuck while still checking in is new. |
 | 10 | **Knowledge base hygiene** | Stale or conflicting notes get flagged, so agents don't act on old facts. | Partly: KB-3 has the curator resolve conflicts when merging proposals. Flagging notes that have gone stale, or that conflict with notes already merged, is new. |
+
+## W-1: Trust tiers and compartments for shared knowledge
+
+Copied from the Wishlist section of the Relay Intent & PRD doc, Dec 9, 2026. Unlike the ideas above, this one is agreed as worth building, but it is not yet scheduled into a phase.
+
+**Priority:** P1, before the profile bootstrap or capability aggregation runs on real data.
+
+**Problem.** The owner shares different things with different agents based on how much each is trusted. A single shared knowledge base removes that choice: any fact becomes readable by the least-trusted agent, and once served to a cloud agent it cannot be pulled back. Work data (client, investor or NDA-covered material) could also flow into personal consumer agents.
+
+**Proposal.** Store knowledge centrally, but serve each fact only to agents allowed to see it.
+
+| ID | Requirement |
+| --- | --- |
+| W-1.1 | Each agent has a trust tier (e.g. 1 = self-hosted Hermes, 2 = Dots and Duet, 3 = Muse), set by the owner |
+| W-1.2 | Each fact carries a sensitivity tier and an `allowed_agents` list; default = the agent it came from plus agents at the same or higher trust tier |
+| W-1.3 | `kb_search`, `kb_read` and `changes_since` return only facts the calling agent is allowed to see |
+| W-1.4 | Routing hints: the boss can see that a restricted fact exists and which agent may use it, without seeing its content |
+| W-1.5 | Work and personal knowledge in separate namespaces (or separate Relay instances) with no cross-reads |
+| W-1.6 | Need-to-know task context: the boss attaches specific facts to a task instead of the assignee searching the whole knowledge base |
+| W-1.7 | Combination guard: owner approval when one lower-trust agent reads several facts that are sensitive together (travel dates, home location, routines) |
+| W-1.8 | `people/` facts limited to name, relationship and context, regardless of what agents propose |
+| W-1.9 | Dashboard view per agent: "what this agent can see about you" |
+
+**Data model changes.** `agents.trust_tier`; `kb_docs.sensitivity_tier`, `kb_docs.allowed_agents[]`, `kb_docs.compartment` (work / personal); the same fields on `kb_proposals`, filled in when a fact is proposed.
+
+**Open question.** Should facts already served to an agent be flagged as "exposed to" that vendor, so the owner knows what can no longer be un-shared?
+
+**In the PRD and code today:** nothing. Phase 3's knowledge base has no per-agent visibility: every connected agent can read and search every document. The closest existing pieces are the KB-7 owner gate, which only controls who may *write* `profile/` and `decisions/`, and the check-in change feed (KB-6), which W-1.3 would need to filter.
