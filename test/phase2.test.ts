@@ -462,6 +462,9 @@ describe("owner PWA surface", () => {
     const m = await manifest.json();
     expect(m.short_name).toBe("Relay");
     expect(m.display).toBe("standalone");
+    // The canonical page URL is /owner/ — the service worker's scope.
+    expect(m.start_url).toBe("/owner/");
+    expect(m.scope).toBe("/owner/");
     expect(m.icons.map((i: { sizes: string }) => i.sizes)).toContain("512x512");
 
     const sw = await fetch(`${BASE}/owner/sw.js`, { headers: OWNER_AUTH });
@@ -477,6 +480,26 @@ describe("owner PWA surface", () => {
     const key = await fetch(`${BASE}/owner/push/key`, { headers: OWNER_AUTH });
     expect(key.status).toBe(200);
     expect((await key.json()).publicKey).toBe(VAPID.publicKey);
+  });
+
+  it("canonicalizes /owner to /owner/ so the page is inside the service-worker scope", async () => {
+    // Unauthenticated requests still get 401 — never the redirect.
+    const anon = await fetch(`${BASE}/owner`, { redirect: "manual" });
+    expect(anon.status).toBe(401);
+
+    const redirect = await fetch(`${BASE}/owner`, { headers: OWNER_AUTH, redirect: "manual" });
+    expect(redirect.status).toBe(303);
+    expect(redirect.headers.get("location")).toBe("/owner/");
+
+    const page = await fetch(`${BASE}/owner/`, { headers: OWNER_AUTH });
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-type")).toContain("text/html");
+    const html = await page.text();
+    expect(html).toContain("Relay — approvals");
+    // The page registers the worker with the explicit scope and the
+    // subscribe flow no longer waits on navigator.serviceWorker.ready.
+    expect(html).toContain('scope: "/owner/"');
+    expect(html).not.toContain("await navigator.serviceWorker.ready");
   });
 });
 

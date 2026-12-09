@@ -65,7 +65,7 @@ export async function buildApp(
   registerOwner(app, cfg, hub, push);
 
   app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 2 }));
-  app.get("/", async () => ({ service: "relay", mcp: "/mcp", status: "/spike/status", owner: "/owner" }));
+  app.get("/", async () => ({ service: "relay", mcp: "/mcp", status: "/spike/status", owner: "/owner/" }));
 
   // --- MCP endpoint (Streamable HTTP, stateless, bearer-protected) ---
   app.all("/mcp", async (req, reply) => {
@@ -145,7 +145,7 @@ export async function buildApp(
 <h1>Relay — status (Phase 2)</h1>
 <h2>Pending approvals (${approvals.pending.length})</h2>
 <table><tr><th>ID</th><th>Agent</th><th>Kind</th><th>Prompt</th><th>Asked (UTC)</th></tr>${approvalRows || '<tr><td colspan="5">none pending</td></tr>'}</table>
-<p>Decide on the <a href="/owner">owner approvals page</a>.</p>
+<p>Decide on the <a href="/owner/">owner approvals page</a>.</p>
 <h2>Agents that have checked in</h2>
 <table><tr><th>Label</th><th>Agent ID</th><th>Last status</th><th>Last check-in (UTC)</th></tr>${agentRows || '<tr><td colspan="4">none yet</td></tr>'}</table>
 <h2>Tasks</h2>

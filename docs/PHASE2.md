@@ -18,6 +18,20 @@ Phase 2 gives every agent a way to ask the owner something — and gives the own
 
 Unchanged, deliberately: the OAuth endpoints, discovery metadata and consent flow; the four Phase 1 MCP tools' shapes (only `check_in`'s `answers` is now populated); task leases; the Hermes task endpoints.
 
+## Push fix (post-release)
+
+The first live test found the **Enable notifications on this device** button completely dead — no permission prompt, no error. Two defects:
+
+- **Service-worker scope mismatch.** The page was served at `/owner`, but the service worker script lives at `/owner/sw.js`, whose default scope is `/owner/` — and `/owner` is *not* inside `/owner/` (prefix match). The page was therefore never controlled by the worker, and `navigator.serviceWorker.ready` in the subscribe flow never resolved: the click handler hung silently on its first `await`. The fix canonicalizes the page to **`/owner/`**: `GET /owner` now 303-redirects to `/owner/` (the redirect sits inside the Basic-auth scope, so unauthenticated requests still get 401), the manifest's `start_url` and `scope` are `/owner/`, and the worker caches `/owner/`. `enablePush()` is also hardened: it reports a "working…" status immediately, registers the worker explicitly and subscribes through the returned registration (no dependence on `serviceWorker.ready`), asks for notification permission before subscribing, and names the failing step (fetch key / subscribe / post subscription) in the status line instead of failing silently.
+- **`/owner` was not reachable in the documented deployment.** `deploy/funnel.sh` Serve-mounted only `/spike`, so the approvals page was not on the tailnet URL at all. The script now also Serve-mounts `/owner` (tailnet-only; `/owner` is *not* added to the Funnel mounts).
+
+Owner steps after pulling this fix:
+
+1. `docker compose up -d --build` (Relay restarts on the new code; no migration, no agent reconnect).
+2. Re-run `deploy/funnel.sh` so the `/owner` Serve mount exists.
+3. On the phone: **delete the existing Relay Home Screen icon and re-add it** from `/owner/` — the manifest `start_url` changed, and iOS keeps the old one otherwise. Old links to `/owner` keep working via the redirect.
+4. Open Relay from the new icon and tap **Enable notifications on this device**; allow the permission prompt.
+
 ## New environment entries
 
 | Entry | Required | Notes |

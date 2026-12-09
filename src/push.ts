@@ -96,7 +96,7 @@ export class PushService {
         const payload = JSON.stringify({
           title: approval.kind === "approval" ? "Relay: approval requested" : "Relay: question from an agent",
           body: `${approval.agent_label}: ${approval.prompt}`,
-          url: "/owner",
+          url: "/owner/",
           approval_id: approval.id,
         });
         for (const sub of subs) {

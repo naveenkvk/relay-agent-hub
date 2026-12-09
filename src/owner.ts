@@ -13,9 +13,14 @@ import type { PushService } from "./push.js";
  * on the server and Phase 2 follows it (deviation noted in PHASE2.md).
  *
  * Deployment note: these routes are tailnet-only, like the status page.
- * deploy/funnel.sh does NOT mount /owner, so the approval queue is never on
- * the public Funnel surface. Auth is the same OWNER_PASSWORD HTTP Basic
- * check as /spike/status.
+ * deploy/funnel.sh Serve-mounts /owner on the tailnet and does NOT mount
+ * it on Funnel, so the approval queue is never on the public surface. Auth
+ * is the same OWNER_PASSWORD HTTP Basic check as /spike/status.
+ *
+ * The page's canonical URL is /owner/ (GET /owner 303-redirects there):
+ * the service worker script lives at /owner/sw.js, whose default scope is
+ * /owner/ — a page at /owner is outside that scope, so it would never be
+ * controlled and navigator.serviceWorker.ready would never resolve.
  */
 
 function esc(s: string): string {
@@ -99,12 +104,12 @@ const SERVICE_WORKER = `
 const CACHE = "relay-owner-v1";
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.add("/owner")).catch(() => {}).then(() => self.skipWaiting())
+    caches.open(CACHE).then((cache) => cache.add("/owner/")).catch(() => {}).then(() => self.skipWaiting())
   );
 });
 self.addEventListener("activate", (event) => { event.waitUntil(clients.claim()); });
 self.addEventListener("fetch", (event) => {
-  event.respondWith(fetch(event.request).catch(() => caches.match("/owner")));
+  event.respondWith(fetch(event.request).catch(() => caches.match("/owner/")));
 });
 self.addEventListener("push", (event) => {
   let data = { title: "Relay", body: "An agent is waiting on you." };
@@ -113,12 +118,12 @@ self.addEventListener("push", (event) => {
     body: data.body || "",
     icon: "/owner/icon-192.png",
     badge: "/owner/icon-192.png",
-    data: { url: data.url || "/owner" },
+    data: { url: data.url || "/owner/" },
   }));
 });
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const url = (event.notification.data && event.notification.data.url) || "/owner";
+  const url = (event.notification.data && event.notification.data.url) || "/owner/";
   event.waitUntil(clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
     for (const client of list) {
       if (client.url.includes("/owner") && "focus" in client) return client.focus();
@@ -180,23 +185,41 @@ function renderPage(pending: ApprovalView[], decided: ApprovalView[], pushEnable
   const pushScript = pushKey
     ? `<script>
 async function enablePush() {
+  const status = document.getElementById("push-status");
+  status.textContent = "Working on it…";
+  let step = "service worker registration";
   try {
-    const reg = await navigator.serviceWorker.ready;
+    if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+      status.textContent = "This browser does not support Web Push.";
+      return;
+    }
+    // Register explicitly and use the returned registration. Do NOT use
+    // navigator.serviceWorker.ready: it only resolves for a worker whose
+    // scope covers this page, and a scope mismatch hangs it forever.
+    const reg = await navigator.serviceWorker.register("/owner/sw.js", { scope: "/owner/" });
+    step = "notification permission";
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted") {
+      status.textContent = "Notification permission was not granted (current setting: " + permission + "). Allow notifications for this site, then tap the button again.";
+      return;
+    }
+    step = "fetch key";
     const res = await fetch("/owner/push/key");
-    if (!res.ok) throw new Error("push key unavailable");
+    if (!res.ok) throw new Error("server returned " + res.status);
     const { publicKey } = await res.json();
+    step = "subscribe";
     const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(publicKey) });
     const j = sub.toJSON();
+    step = "post subscription";
     const posted = await fetch("/owner/push/subscribe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ endpoint: j.endpoint, keys: j.keys, device_label: navigator.userAgent.slice(0, 80) }),
     });
-    document.getElementById("push-status").textContent = posted.ok
-      ? "Notifications enabled on this device."
-      : "Subscription failed — try again.";
+    if (!posted.ok) throw new Error("server returned " + posted.status);
+    status.textContent = "Notifications enabled on this device.";
   } catch (err) {
-    document.getElementById("push-status").textContent = "Could not enable notifications: " + err.message;
+    status.textContent = "Could not enable notifications — " + step + " failed: " + err.message;
   }
 }
 function urlBase64ToUint8Array(b64) {
@@ -230,14 +253,14 @@ button.deny{background:#dc2626;color:#fff;border-color:#dc2626}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding:.35rem .5rem;text-align:left;font-size:.9rem}
 </style></head><body>
 <h1>Relay — approvals (${pending.length} pending)</h1>
-<p><a href="/owner">Refresh</a> · <a href="/spike/status">Status page</a></p>
+<p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a></p>
 ${pushSection}
 <h2>Waiting on you</h2>
 ${pending.map(pendingCard).join("") || "<p>Nothing pending. 🎉</p>"}
 <h2>Decided</h2>
 <table><tr><th>Agent</th><th>Kind</th><th>Prompt</th><th>Outcome</th><th>At (UTC)</th></tr>${decided.map(decidedRow).join("") || '<tr><td colspan="5">nothing yet</td></tr>'}</table>
 <script>
-if ("serviceWorker" in navigator) { navigator.serviceWorker.register("/owner/sw.js").catch(() => {}); }
+if ("serviceWorker" in navigator) { navigator.serviceWorker.register("/owner/sw.js", { scope: "/owner/" }).catch(() => {}); }
 </script>
 ${pushScript}
 </body></html>`;
@@ -262,7 +285,14 @@ export function registerOwner(app: FastifyInstance, cfg: RelayConfig, hub: Hub, 
       }
     });
 
+    // The canonical page URL is /owner/ — the service worker's scope.
+    // This redirect lives inside the Basic-auth scope, so an
+    // unauthenticated request still gets a 401, never the redirect.
     scope.get("/owner", async (_req, reply) => {
+      return reply.status(303).header("Location", "/owner/").send();
+    });
+
+    scope.get("/owner/", async (_req, reply) => {
       const { pending, decided } = await hub.listApprovals();
       return reply.type("text/html").send(renderPage(pending, decided, push.enabled, Boolean(push.publicKey)));
     });
@@ -272,8 +302,8 @@ export function registerOwner(app: FastifyInstance, cfg: RelayConfig, hub: Hub, 
         name: "Relay — owner approvals",
         short_name: "Relay",
         description: "The approval queue for your Relay agents.",
-        start_url: "/owner",
-        scope: "/owner",
+        start_url: "/owner/",
+        scope: "/owner/",
         display: "standalone",
         background_color: "#1e293b",
         theme_color: "#1e293b",
@@ -327,7 +357,7 @@ export function registerOwner(app: FastifyInstance, cfg: RelayConfig, hub: Hub, 
       if (b.id && (b.decision === "approved" || b.decision === "denied")) {
         await hub.decideApproval(b.id, b.decision, b.note || undefined);
       }
-      return reply.status(303).header("Location", "/owner").send();
+      return reply.status(303).header("Location", "/owner/").send();
     });
 
     scope.post("/owner/answer", async (req, reply) => {
@@ -335,7 +365,7 @@ export function registerOwner(app: FastifyInstance, cfg: RelayConfig, hub: Hub, 
       if (b.id) {
         await hub.answerQuestion(b.id, { choice: b.choice || undefined, note: b.note || undefined });
       }
-      return reply.status(303).header("Location", "/owner").send();
+      return reply.status(303).header("Location", "/owner/").send();
     });
   });
 }
