@@ -20,6 +20,14 @@ export interface RelayConfig {
   vapidPrivateKey?: string;
   /** VAPID subject (mailto: URL). Defaults to mailto:relay@localhost. */
   vapidSubject?: string;
+  /**
+   * Secret used to sign owner-UI session cookies (OWNER_SESSION_SECRET).
+   * Optional: when unset, the signing key is derived from OWNER_PASSWORD,
+   * so changing the owner password invalidates all sessions.
+   */
+  ownerSessionSecret?: string;
+  /** Owner-UI session cookie lifetime in days (OWNER_SESSION_DAYS, default 90). */
+  ownerSessionDays?: number;
 }
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig {
@@ -31,6 +39,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig
   }
   const leaseMinutes = Number(env.TASK_LEASE_MINUTES ?? 30);
   const approvalExpiryHours = Number(env.APPROVAL_EXPIRY_HOURS ?? 24);
+  const ownerSessionDays = Number(env.OWNER_SESSION_DAYS ?? 90);
   return {
     publicUrl,
     port,
@@ -44,5 +53,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig
     vapidPublicKey: env.VAPID_PUBLIC_KEY || undefined,
     vapidPrivateKey: env.VAPID_PRIVATE_KEY || undefined,
     vapidSubject: env.VAPID_SUBJECT || undefined,
+    ownerSessionSecret: env.OWNER_SESSION_SECRET || undefined,
+    ownerSessionDays: Number.isFinite(ownerSessionDays) && ownerSessionDays > 0 ? ownerSessionDays : 90,
   };
 }

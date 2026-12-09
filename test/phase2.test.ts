@@ -8,6 +8,7 @@ import type { Pool } from "pg";
 import { generateVAPIDKeys } from "web-push";
 
 import { buildApp } from "../src/server.js";
+import { makeOwnerSessionToken } from "../src/owner.js";
 import type { RelayConfig } from "../src/config.js";
 import type { PushSendFn } from "../src/push.js";
 
@@ -500,6 +501,61 @@ describe("owner PWA surface", () => {
     // subscribe flow no longer waits on navigator.serviceWorker.ready.
     expect(html).toContain('scope: "/owner/"');
     expect(html).not.toContain("await navigator.serviceWorker.ready");
+  });
+});
+
+describe("owner session cookie", () => {
+  function sessionSetCookie(res: Response): string | undefined {
+    const all = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+    return all.find((c) => c.startsWith("relay_owner_session="));
+  }
+
+  it("issues a persistent session cookie on password auth, then accepts the cookie alone", async () => {
+    // A Basic-authenticated page load sets the session cookie (90-day default).
+    const page = await fetch(`${BASE}/owner/`, { headers: OWNER_AUTH });
+    expect(page.status).toBe(200);
+    const setCookie = sessionSetCookie(page);
+    expect(setCookie, "Set-Cookie for relay_owner_session").toBeTruthy();
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("Secure");
+    expect(setCookie).toContain("SameSite=Lax");
+    expect(setCookie).toContain("Path=/owner");
+    expect(setCookie).toContain(`Max-Age=${90 * 86_400}`);
+    const value = setCookie!.slice("relay_owner_session=".length, setCookie!.indexOf(";"));
+    expect(value.split(".")).toHaveLength(2);
+
+    // The cookie alone (no Authorization header) authenticates — this is
+    // what a notification click in the home-screen PWA relies on — and a
+    // request with a valid cookie is not re-issued one.
+    const viaCookie = await fetch(`${BASE}/owner/`, {
+      headers: { Cookie: `relay_owner_session=${value}` },
+    });
+    expect(viaCookie.status).toBe(200);
+    expect(await viaCookie.text()).toContain("Relay — approvals");
+    expect(sessionSetCookie(viaCookie)).toBeUndefined();
+  });
+
+  it("rejects a tampered session cookie", async () => {
+    const page = await fetch(`${BASE}/owner/`, { headers: OWNER_AUTH });
+    const setCookie = sessionSetCookie(page)!;
+    const value = setCookie.slice("relay_owner_session=".length, setCookie.indexOf(";"));
+    const [exp, sig] = value.split(".");
+    const flipped = (sig[0] === "A" ? "B" : "A") + sig.slice(1);
+    const res = await fetch(`${BASE}/owner/`, {
+      headers: { Cookie: `relay_owner_session=${exp}.${flipped}` },
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("www-authenticate")).toContain("Basic");
+  });
+
+  it("rejects an expired session cookie", async () => {
+    // Correctly signed (with the password-derived key, as the server does)
+    // but with an expiry in the past.
+    const expired = makeOwnerSessionToken(cfg, Math.floor(Date.now() / 1000) - 3600);
+    const res = await fetch(`${BASE}/owner/`, {
+      headers: { Cookie: `relay_owner_session=${expired}` },
+    });
+    expect(res.status).toBe(401);
   });
 });
 

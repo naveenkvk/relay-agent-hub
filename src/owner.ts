@@ -1,3 +1,4 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { RelayConfig } from "./config.js";
@@ -15,7 +16,10 @@ import type { PushService } from "./push.js";
  * Deployment note: these routes are tailnet-only, like the status page.
  * deploy/funnel.sh Serve-mounts /owner on the tailnet and does NOT mount
  * it on Funnel, so the approval queue is never on the public surface. Auth
- * is the same OWNER_PASSWORD HTTP Basic check as /spike/status.
+ * is the same OWNER_PASSWORD HTTP Basic check as /spike/status — plus a
+ * persistent session cookie (below), because Basic credentials do not
+ * survive in the iOS home-screen PWA context and the owner would have to
+ * type the password on every open, including notification clicks.
  *
  * The page's canonical URL is /owner/ (GET /owner 303-redirects there):
  * the service worker script lives at /owner/sw.js, whose default scope is
@@ -25,6 +29,64 @@ import type { PushService } from "./push.js";
 
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
+// --- Owner session cookie ---
+//
+// Stateless signed token: base64url(expiry_unix) + "." +
+// base64url(HMAC-SHA256(key, "relay-owner:" + expiry_unix)). The signing
+// key is OWNER_SESSION_SECRET when set; otherwise it is derived as
+// SHA-256 of a fixed label plus the OWNER_PASSWORD, so no extra env is
+// required — and changing the owner password invalidates every session.
+
+export const OWNER_SESSION_COOKIE = "relay_owner_session";
+const SESSION_KEY_LABEL = "relay-owner-session-key";
+const SESSION_SIGN_PREFIX = "relay-owner:";
+const DEFAULT_SESSION_DAYS = 90;
+
+function sessionDays(cfg: RelayConfig): number {
+  return cfg.ownerSessionDays && cfg.ownerSessionDays > 0 ? cfg.ownerSessionDays : DEFAULT_SESSION_DAYS;
+}
+
+function sessionKey(cfg: RelayConfig): Buffer {
+  if (cfg.ownerSessionSecret) return Buffer.from(cfg.ownerSessionSecret, "utf8");
+  return createHash("sha256").update(`${SESSION_KEY_LABEL}:${cfg.ownerPassword}`).digest();
+}
+
+/** Build a session token expiring at `expiryUnix` (seconds). Exported for tests. */
+export function makeOwnerSessionToken(cfg: RelayConfig, expiryUnix: number): string {
+  const exp = String(Math.floor(expiryUnix));
+  const sig = createHmac("sha256", sessionKey(cfg)).update(SESSION_SIGN_PREFIX + exp).digest("base64url");
+  return `${Buffer.from(exp, "utf8").toString("base64url")}.${sig}`;
+}
+
+function verifyOwnerSessionToken(cfg: RelayConfig, token: string | undefined, nowUnix: number): boolean {
+  if (!token) return false;
+  const dot = token.indexOf(".");
+  if (dot <= 0) return false;
+  const exp = Buffer.from(token.slice(0, dot), "base64url").toString("utf8");
+  if (!/^\d+$/.test(exp) || Number(exp) <= nowUnix) return false;
+  const expected = createHmac("sha256", sessionKey(cfg)).update(SESSION_SIGN_PREFIX + exp).digest();
+  const given = Buffer.from(token.slice(dot + 1), "base64url");
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const name = part.slice(0, eq).trim();
+    if (name) out[name] = part.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+function sessionSetCookieHeader(cfg: RelayConfig, nowUnix: number): string {
+  const days = sessionDays(cfg);
+  const value = makeOwnerSessionToken(cfg, nowUnix + days * 86_400);
+  return `${OWNER_SESSION_COOKIE}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/owner; Max-Age=${days * 86_400}`;
 }
 
 // --- Icons: a white "R" on dark slate, drawn as a tiny PNG at runtime. ---
@@ -271,17 +333,27 @@ ${pushScript}
 export function registerOwner(app: FastifyInstance, cfg: RelayConfig, hub: Hub, push: PushService) {
   void app.register(async (scope) => {
     scope.addHook("preHandler", async (req: FastifyRequest, reply: FastifyReply) => {
+      const nowUnix = Math.floor(Date.now() / 1000);
+      const cookies = parseCookies(req.headers.cookie);
+      const viaCookie = verifyOwnerSessionToken(cfg, cookies[OWNER_SESSION_COOKIE], nowUnix);
+      let viaBasic = false;
       const header = req.headers.authorization;
-      let ok = false;
       if (header?.startsWith("Basic ")) {
         const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
-        ok = decoded.slice(decoded.indexOf(":") + 1) === cfg.ownerPassword;
+        viaBasic = decoded.slice(decoded.indexOf(":") + 1) === cfg.ownerPassword;
       }
-      if (!ok) {
+      if (!viaCookie && !viaBasic) {
         await reply
           .status(401)
           .header("WWW-Authenticate", 'Basic realm="Relay owner"')
           .send("owner password required");
+        return;
+      }
+      // Authenticated by password alone: (re)issue the session cookie so
+      // one password entry inside the PWA persists across later opens —
+      // notification clicks land on /owner/ carrying this cookie.
+      if (viaBasic && !viaCookie) {
+        reply.header("Set-Cookie", sessionSetCookieHeader(cfg, nowUnix));
       }
     });
 

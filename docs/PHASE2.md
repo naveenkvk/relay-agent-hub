@@ -32,6 +32,16 @@ Owner steps after pulling this fix:
 3. On the phone: **delete the existing Relay Home Screen icon and re-add it** from `/owner/` — the manifest `start_url` changed, and iOS keeps the old one otherwise. Old links to `/owner` keep working via the redirect.
 4. Open Relay from the new icon and tap **Enable notifications on this device**; allow the permission prompt.
 
+### Persistent owner session (post-release)
+
+The next live test found the follow-on problem: tapping a push notification opened `/owner/` at the "owner password required" prompt. HTTP Basic credentials do not persist in the iOS Home Screen PWA context, so the password had to be typed on every open. The owner UI now issues a **persistent session cookie** (`relay_owner_session`) after the first successful password entry:
+
+- The cookie is a stateless signed token — `base64url(expiry) + "." + base64url(HMAC-SHA256(key, "relay-owner:" + expiry))` — HttpOnly, Secure, SameSite=Lax, `Path=/owner`, with a **90-day** default lifetime. The owner scope accepts a valid cookie in place of the Basic password, and (re)issues the cookie on any request that authenticated by password alone. Notification clicks land on `/owner/` carrying the cookie, so the queue opens with no login prompt. The `/spike/status` page is unchanged (Basic only).
+- Signing key: `OWNER_SESSION_SECRET` when set; otherwise the key is derived from `OWNER_PASSWORD` (SHA-256 of a fixed label plus the password), so no new env is required — and **changing the owner password invalidates all outstanding sessions**. Set `OWNER_SESSION_SECRET` if sessions should survive a password change.
+- `OWNER_SESSION_DAYS` tunes the lifetime (default 90).
+
+Owner steps after pulling this fix: `docker compose up -d --build`, then open Relay once from the Home Screen icon and type the password one last time; later opens (including from notifications) skip it for the session lifetime.
+
 ## New environment entries
 
 | Entry | Required | Notes |
@@ -39,6 +49,8 @@ Owner steps after pulling this fix:
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | For push | Your VAPID key pair. Generate once (below) and keep the private key only in `.env`. |
 | `VAPID_SUBJECT` | For push | Contact URL for the push services; a `mailto:` address is the usual choice. Defaults to `mailto:relay@localhost` if unset. |
 | `APPROVAL_EXPIRY_HOURS` | No | Hours before an unanswered question/approval expires and resolves to deny. Default 24. |
+| `OWNER_SESSION_DAYS` | No | Lifetime of the owner-page session cookie issued after a password entry. Default 90. |
+| `OWNER_SESSION_SECRET` | No | Signing key for owner session cookies. When unset, the key is derived from `OWNER_PASSWORD`, so changing the password invalidates all sessions. |
 
 Generating VAPID keys (one time, free, offline):
 
