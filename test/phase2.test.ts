@@ -118,7 +118,7 @@ async function mcpClient(accessToken: string): Promise<Client> {
   const transport = new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
   });
-  const client = new Client({ name: "phase2-test", version: "0.3.0" });
+  const client = new Client({ name: "phase2-test", version: "0.4.0" });
   await client.connect(transport);
   return client;
 }
@@ -214,7 +214,7 @@ afterAll(async () => {
 });
 
 describe("ask_owner over MCP", () => {
-  it("is exposed as a write tool, and check_in speaks protocol 0.3.0", async () => {
+  it("is exposed as a write tool, and check_in speaks protocol 0.4.0", async () => {
     const client = await mcpClient((await getTokens("agent-a")).access_token);
     try {
       const tools = await client.listTools();
@@ -222,7 +222,7 @@ describe("ask_owner over MCP", () => {
       expect(ask, "ask_owner").toBeTruthy();
       expect(ask!.annotations?.readOnlyHint).toBe(false);
       const probe = await call(client, "check_in", { status: "idle" });
-      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.3.0");
+      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.4.0");
     } finally {
       await client.close();
     }
@@ -438,7 +438,7 @@ describe("Hermes REST approvals", () => {
     });
     expect(checkIn.status).toBe(200);
     const ci = await checkIn.json();
-    expect(ci.protocol_version).toBe("0.3.0");
+    expect(ci.protocol_version).toBe("0.4.0");
     const mine = (ci.answers as Answer[]).find((x) => x.approval_id === approval.id);
     expect(mine?.decision).toBe("approved");
     expect(mine?.action_payload).toBe(payload);

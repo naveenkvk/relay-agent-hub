@@ -64,7 +64,7 @@ export async function buildApp(
   registerApi(app, cfg, hub);
   registerOwner(app, cfg, hub, push);
 
-  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 2 }));
+  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 3 }));
   app.get("/", async () => ({ service: "relay", mcp: "/mcp", status: "/spike/status", owner: "/owner/" }));
 
   // --- MCP endpoint (Streamable HTTP, stateless, bearer-protected) ---
@@ -115,6 +115,14 @@ export async function buildApp(
           `<tr><td>${esc(a.id)}</td><td>${esc(a.agent_label)}</td><td>${esc(a.kind)}</td><td>${esc(a.prompt)}</td><td>${esc(a.created_at)}</td></tr>`,
       )
       .join("");
+    const kbProposals = await hub.listPendingKbProposals();
+    const kbProposalRows = kbProposals
+      .map(
+        (p) =>
+          `<tr><td>${esc(p.id)}</td><td>${esc(p.path)}</td><td>${esc(p.kind)}</td><td>${esc(p.agent_id)}</td>` +
+          `<td>${p.requires_owner_approval ? "yes" : "no"}</td><td>${esc(p.created_at)}</td></tr>`,
+      )
+      .join("");
     const agentRows = data.latestCheckins
       .map(
         (c) =>
@@ -142,10 +150,12 @@ export async function buildApp(
 <html><head><meta charset="utf-8"><title>Relay — status</title>
 <style>body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}table{border-collapse:collapse;width:100%;margin-bottom:2rem}td,th{border:1px solid #ccc;padding:.4rem .6rem;text-align:left}</style>
 </head><body>
-<h1>Relay — status (Phase 2)</h1>
+<h1>Relay — status (Phase 3)</h1>
 <h2>Pending approvals (${approvals.pending.length})</h2>
 <table><tr><th>ID</th><th>Agent</th><th>Kind</th><th>Prompt</th><th>Asked (UTC)</th></tr>${approvalRows || '<tr><td colspan="5">none pending</td></tr>'}</table>
 <p>Decide on the <a href="/owner/">owner approvals page</a>.</p>
+<h2>Pending KB proposals (${kbProposals.length})</h2>
+<table><tr><th>ID</th><th>Path</th><th>Kind</th><th>Proposer</th><th>Needs owner approval</th><th>Proposed (UTC)</th></tr>${kbProposalRows || '<tr><td colspan="6">none pending</td></tr>'}</table>
 <h2>Agents that have checked in</h2>
 <table><tr><th>Label</th><th>Agent ID</th><th>Last status</th><th>Last check-in (UTC)</th></tr>${agentRows || '<tr><td colspan="4">none yet</td></tr>'}</table>
 <h2>Tasks</h2>

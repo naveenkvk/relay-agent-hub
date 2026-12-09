@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, lt } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { RelayConfig } from "./config.js";
 import type { RelayDb } from "./db/index.js";
 import * as s from "./db/schema.js";
 import { newId, type AgentIdentity } from "./store.js";
 
-export const PROTOCOL_VERSION = "0.3.0";
+export const PROTOCOL_VERSION = "0.4.0";
+
+/** KB paths are namespace/name: lowercase segments, at least one slash. */
+const KB_PATH_RE = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-_.]*)+$/;
 
 export type TaskStatus = "open" | "claimed" | "done";
 
@@ -58,12 +61,79 @@ export type AnswerView = {
   action_payload?: string;
 }
 
+// --- Knowledge base (Phase 3) ---
+
+/** The one agent allowed to curate the KB (KB-3): Hermes. */
+export const CURATOR_AGENT_ID = "hermes";
+
+/** Namespaces only the owner may change (KB-7). */
+export const OWNER_ONLY_PREFIXES = ["profile/", "decisions/"] as const;
+
+export type KbDocView = {
+  id: string;
+  path: string;
+  title: string;
+  body: string;
+  version: number;
+  trust: string;
+  updated_by_agent_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type KbDocSummary = {
+  path: string;
+  title: string;
+  version: number;
+  trust: string;
+  updated_by_agent_id: string;
+  updated_at: string;
+}
+
+export type KbSearchHit = {
+  path: string;
+  title: string;
+  snippet: string;
+  version: number;
+  rank: number;
+}
+
+export type KbProposalKind = "create" | "update";
+export type KbProposalStatus = "pending" | "applied" | "rejected";
+
+export type KbProposalView = {
+  id: string;
+  agent_id: string;
+  kind: KbProposalKind;
+  path: string;
+  title: string;
+  body: string;
+  base_version: number | null;
+  status: KbProposalStatus;
+  decided_by_agent_id: string | null;
+  decision_note: string | null;
+  requires_owner_approval: boolean;
+  approval_id: string | null;
+  /** Set on the kb_apply response: the document version the apply produced. */
+  resulting_version: number | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+/** One KB change, delivered in check_in's kb_changes since the caller's cursor (KB-6). */
+export type KbChangeView = {
+  path: string;
+  version: number;
+  updated_at: string;
+  changed_by_agent_id: string;
+}
+
 export type CheckInResult = {
   protocol_version: string;
   paused: false;
   tasks: { id: string; title: string; instructions: string }[];
   answers: AnswerView[];
-  kb_changes: [];
+  kb_changes: KbChangeView[];
   next_kb_cursor: string;
   next_check_in_by: string;
 }
@@ -76,7 +146,15 @@ export class HubError extends Error {
       | "task_not_claimed"
       | "task_not_held"
       | "task_assigned_to_other"
-      | "task_claimed_by_other",
+      | "task_claimed_by_other"
+      | "kb_not_found"
+      | "kb_already_exists"
+      | "kb_invalid_request"
+      | "kb_proposal_not_found"
+      | "kb_proposal_not_pending"
+      | "kb_version_conflict"
+      | "kb_owner_approval_required"
+      | "not_curator",
     message: string,
   ) {
     super(message);
@@ -85,6 +163,8 @@ export class HubError extends Error {
 
 type TaskRow = typeof s.tasks.$inferSelect;
 type ApprovalRow = typeof s.approvals.$inferSelect;
+type KbDocRow = typeof s.kbDocuments.$inferSelect;
+type KbProposalRow = typeof s.kbProposals.$inferSelect;
 
 function approvalToView(row: ApprovalRow): ApprovalView {
   return {
@@ -106,6 +186,55 @@ function approvalToView(row: ApprovalRow): ApprovalView {
     decided_at: row.decidedAt?.toISOString() ?? null,
     expires_at: row.expiresAt.toISOString(),
   };
+}
+
+function kbDocToView(row: KbDocRow): KbDocView {
+  return {
+    id: row.id,
+    path: row.path,
+    title: row.title,
+    body: row.body,
+    version: row.version,
+    trust: row.trust,
+    updated_by_agent_id: row.updatedByAgentId,
+    created_at: row.createdAt.toISOString(),
+    updated_at: row.updatedAt.toISOString(),
+  };
+}
+
+function kbDocToSummary(row: KbDocRow): KbDocSummary {
+  return {
+    path: row.path,
+    title: row.title,
+    version: row.version,
+    trust: row.trust,
+    updated_by_agent_id: row.updatedByAgentId,
+    updated_at: row.updatedAt.toISOString(),
+  };
+}
+
+function kbProposalToView(row: KbProposalRow, resultingVersion: number | null = null): KbProposalView {
+  return {
+    id: row.id,
+    agent_id: row.agentId,
+    kind: row.kind as KbProposalKind,
+    path: row.path,
+    title: row.title,
+    body: row.body,
+    base_version: row.baseVersion,
+    status: row.status as KbProposalStatus,
+    decided_by_agent_id: row.decidedByAgentId,
+    decision_note: row.decisionNote,
+    requires_owner_approval: row.requiresOwnerApproval,
+    approval_id: row.approvalId,
+    resulting_version: resultingVersion,
+    created_at: row.createdAt.toISOString(),
+    decided_at: row.decidedAt?.toISOString() ?? null,
+  };
+}
+
+export function isOwnerOnlyPath(path: string): boolean {
+  return OWNER_ONLY_PREFIXES.some((p) => path.startsWith(p));
 }
 
 function toView(row: TaskRow): TaskView {
@@ -195,13 +324,14 @@ export class Hub {
       ...open.filter((t) => t.assigneeAgentId === null || t.assigneeAgentId === agent.agentId),
     ];
     const answers = await this.collectAnswers(agent);
+    const kb = await this.kbChangesSince(args.kb_cursor);
     return {
       protocol_version: PROTOCOL_VERSION,
       paused: false,
       tasks: visible.map((t) => ({ id: t.id, title: t.title, instructions: t.instructions })),
       answers,
-      kb_changes: [],
-      next_kb_cursor: args.kb_cursor ?? "0",
+      kb_changes: kb.changes,
+      next_kb_cursor: kb.nextCursor,
       next_check_in_by: new Date(Date.now() + this.cfg.leaseMs).toISOString(),
     };
   }
@@ -473,6 +603,353 @@ export class Hub {
     const view = approvalToView(updated[0]);
     this.fireApprovalWebhook("approval.answered", view);
     return view;
+  }
+
+  // --- Knowledge base (Phase 3: KB-1..KB-7) ---
+  //
+  // Agents never write documents directly: they propose (KB-2), the curator
+  // (Hermes) applies or rejects (KB-3), and every applied change appends a
+  // kb_versions row whose serial id is the change-feed sequence (KB-4, KB-6).
+  // Proposals into profile/ or decisions/ additionally need the owner's
+  // approval through the Phase 2 queue (KB-7).
+
+  private async getKbDocByPath(path: string): Promise<KbDocRow | undefined> {
+    const [row] = await this.db.select().from(s.kbDocuments).where(eq(s.kbDocuments.path, path));
+    return row;
+  }
+
+  private async getKbProposal(id: string): Promise<KbProposalRow | undefined> {
+    const [row] = await this.db.select().from(s.kbProposals).where(eq(s.kbProposals.id, id));
+    return row;
+  }
+
+  /**
+   * The change feed behind check_in (KB-6). The cursor is the kb_versions
+   * serial sequence as a string. A caller with no cursor (or the legacy "0")
+   * establishes its baseline: no backlog, just the current sequence to diff
+   * against next time.
+   */
+  private async kbChangesSince(
+    cursorStr?: string,
+  ): Promise<{ changes: KbChangeView[]; nextCursor: string }> {
+    const parsed =
+      cursorStr != null && /^\d+$/.test(cursorStr.trim()) ? Number(cursorStr.trim()) : null;
+    const [{ maxSeq }] = await this.db
+      .select({ maxSeq: sql<number>`coalesce(max(${s.kbVersions.id}), 0)::int` })
+      .from(s.kbVersions);
+    if (parsed === null || parsed === 0) {
+      return { changes: [], nextCursor: String(maxSeq) };
+    }
+    const rows = await this.db
+      .select({
+        path: s.kbDocuments.path,
+        version: s.kbVersions.version,
+        createdAt: s.kbVersions.createdAt,
+        changedByAgentId: s.kbVersions.changedByAgentId,
+      })
+      .from(s.kbVersions)
+      .innerJoin(s.kbDocuments, eq(s.kbVersions.documentId, s.kbDocuments.id))
+      .where(gt(s.kbVersions.id, parsed))
+      .orderBy(asc(s.kbVersions.id));
+    return {
+      changes: rows.map((r) => ({
+        path: r.path,
+        version: r.version,
+        updated_at: r.createdAt.toISOString(),
+        changed_by_agent_id: r.changedByAgentId,
+      })),
+      nextCursor: String(Math.max(maxSeq, parsed)),
+    };
+  }
+
+  /** Read one document by exact path, or list documents (optionally by prefix). */
+  async kbRead(args: { path?: string }): Promise<{ document: KbDocView | null; documents: KbDocSummary[] }> {
+    const path = args.path?.trim() || undefined;
+    if (path) {
+      const doc = await this.getKbDocByPath(path);
+      if (doc) return { document: kbDocToView(doc), documents: [] };
+      const listed = await this.listKbDocs(path);
+      if (listed.length === 0) {
+        throw new HubError("kb_not_found", `no KB document at or under path: ${path}`);
+      }
+      return { document: null, documents: listed };
+    }
+    return { document: null, documents: await this.listKbDocs() };
+  }
+
+  private async listKbDocs(prefix?: string): Promise<KbDocSummary[]> {
+    const rows = await this.db.select().from(s.kbDocuments).orderBy(asc(s.kbDocuments.path));
+    return rows.filter((r) => !prefix || r.path.startsWith(prefix)).map(kbDocToSummary);
+  }
+
+  /** Full-text search over title + body (KB-5, P0). Title terms weigh more
+   *  than body terms (the trigger stores title at weight A, body at B). */
+  async kbSearch(args: { query: string; limit?: number }): Promise<KbSearchHit[]> {
+    const query = args.query.trim();
+    if (!query) throw new HubError("kb_invalid_request", "a search query is required");
+    const limit = Math.min(Math.max(args.limit ?? 10, 1), 50);
+    const result = await this.db.execute(sql`
+      SELECT path, title, version,
+        ts_headline('english', body, websearch_to_tsquery('english', ${query}),
+          'StartSel=<b>, StopSel=</b>, MaxFragments=2, MaxWords=24, MinWords=8') AS snippet,
+        ts_rank(search_vector, websearch_to_tsquery('english', ${query})) AS rank
+      FROM kb_documents
+      WHERE search_vector @@ websearch_to_tsquery('english', ${query})
+      ORDER BY rank DESC, path ASC
+      LIMIT ${limit}
+    `);
+    const rows = result.rows as {
+      path: string;
+      title: string;
+      version: number;
+      snippet: string;
+      rank: number | string;
+    }[];
+    return rows.map((r) => ({
+      path: r.path,
+      title: r.title,
+      snippet: r.snippet,
+      version: r.version,
+      rank: Number(r.rank),
+    }));
+  }
+
+  /** Propose a create or update (KB-2). Nothing lands in the KB until the
+   *  curator applies the proposal. */
+  async kbPropose(
+    agent: AgentIdentity,
+    args: { kind: KbProposalKind; path: string; title: string; body: string; baseVersion?: number },
+  ): Promise<KbProposalView> {
+    const path = args.path.trim();
+    if (!KB_PATH_RE.test(path)) {
+      throw new HubError(
+        "kb_invalid_request",
+        `invalid KB path "${args.path}": expected namespace/name, e.g. topics/cooking`,
+      );
+    }
+    const existing = await this.getKbDocByPath(path);
+    if (args.kind === "create") {
+      if (existing) {
+        throw new HubError(
+          "kb_already_exists",
+          `a KB document already exists at ${path} (version ${existing.version}); propose an update instead`,
+        );
+      }
+      if (args.baseVersion != null) {
+        throw new HubError("kb_invalid_request", "base_version is only meaningful for updates");
+      }
+    } else {
+      if (!existing) {
+        throw new HubError("kb_not_found", `no KB document at ${path}; propose a create instead`);
+      }
+      if (args.baseVersion == null) {
+        throw new HubError(
+          "kb_invalid_request",
+          "base_version is required for updates: the document version your edit is based on",
+        );
+      }
+    }
+    const row: KbProposalRow = {
+      id: newId("kbp"),
+      agentId: agent.agentId,
+      agentLabel: agent.agentLabel,
+      kind: args.kind,
+      path,
+      title: args.title,
+      body: args.body,
+      baseVersion: args.baseVersion ?? null,
+      status: "pending",
+      decidedByAgentId: null,
+      decisionNote: null,
+      requiresOwnerApproval: isOwnerOnlyPath(path),
+      approvalId: null,
+      createdAt: new Date(),
+      decidedAt: null,
+    };
+    await this.db.insert(s.kbProposals).values(row);
+    const view = kbProposalToView(row);
+    this.fireKbWebhook("kb.proposed", view);
+    return view;
+  }
+
+  /**
+   * The KB-7 gate behind kbApply. Returns true only when the linked owner
+   * approval is approved. When there is no usable approval yet (none raised,
+   * or the previous one was denied/expired), this raises a fresh approval
+   * request through the Phase 2 queue — attributed to the curator, who is
+   * the one trying to apply — and returns false.
+   */
+  private async ensureKbOwnerApproval(
+    curator: AgentIdentity,
+    proposal: KbProposalRow,
+  ): Promise<boolean> {
+    if (proposal.approvalId) {
+      const [appr] = await this.db
+        .select()
+        .from(s.approvals)
+        .where(eq(s.approvals.id, proposal.approvalId));
+      if (appr?.status === "approved") return true;
+      if (appr?.status === "pending") return false;
+      // denied / answered / expired: fall through and ask again.
+    }
+    const bodyHash = createHash("sha256").update(proposal.body, "utf8").digest("hex");
+    const payload =
+      `kb_apply proposal=${proposal.id} path=${proposal.path} kind=${proposal.kind}` +
+      (proposal.baseVersion != null ? ` base_version=${proposal.baseVersion}` : "") +
+      ` body_sha256=${bodyHash}`;
+    const view = await this.askOwner(curator, {
+      kind: "approval",
+      prompt: `KB: apply ${proposal.kind} to ${proposal.path}?`,
+      context:
+        `Proposed by ${proposal.agentId} (${proposal.agentLabel}). This path is in an owner-only ` +
+        `namespace (KB-7), so it needs your approval before the curator can apply it.\n\n` +
+        `Title: ${proposal.title}\n\n${proposal.body}`,
+      actionPayload: payload,
+    });
+    await this.db
+      .update(s.kbProposals)
+      .set({ approvalId: view.id })
+      .where(eq(s.kbProposals.id, proposal.id));
+    return false;
+  }
+
+  /** Apply a pending proposal (KB-3, curator only). Writes the document,
+   *  bumps its version, and appends the kb_versions history row atomically. */
+  async kbApply(agent: AgentIdentity, proposalId: string): Promise<KbProposalView> {
+    if (agent.agentId !== CURATOR_AGENT_ID) {
+      throw new HubError("not_curator", `only the curator (${CURATOR_AGENT_ID}) may apply KB proposals`);
+    }
+    const proposal = await this.getKbProposal(proposalId);
+    if (!proposal) throw new HubError("kb_proposal_not_found", `no such KB proposal: ${proposalId}`);
+    if (proposal.status !== "pending") {
+      throw new HubError("kb_proposal_not_pending", `KB proposal ${proposalId} is already ${proposal.status}`);
+    }
+    if (proposal.requiresOwnerApproval) {
+      await this.expireApprovals();
+      const approved = await this.ensureKbOwnerApproval(agent, proposal);
+      if (!approved) {
+        throw new HubError(
+          "kb_owner_approval_required",
+          `proposal ${proposalId} touches an owner-only namespace (${proposal.path}); ` +
+            "an owner approval has been requested — apply again once the owner approves it",
+        );
+      }
+    }
+    const now = new Date();
+    let resultingVersion = 0;
+    const applied = await this.db.transaction(async (tx) => {
+      const [doc] = await tx.select().from(s.kbDocuments).where(eq(s.kbDocuments.path, proposal.path));
+      let docId: string;
+      if (proposal.kind === "create") {
+        if (doc) {
+          throw new HubError(
+            "kb_version_conflict",
+            `${proposal.path} was created (version ${doc.version}) after this proposal was made; re-propose as an update`,
+          );
+        }
+        docId = newId("kbd");
+        resultingVersion = 1;
+        await tx.insert(s.kbDocuments).values({
+          id: docId,
+          path: proposal.path,
+          title: proposal.title,
+          body: proposal.body,
+          version: 1,
+          trust: proposal.requiresOwnerApproval ? "owner" : "curated",
+          updatedByAgentId: proposal.agentId,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } else {
+        if (!doc) {
+          throw new HubError("kb_version_conflict", `${proposal.path} no longer exists`);
+        }
+        if (doc.version !== proposal.baseVersion) {
+          throw new HubError(
+            "kb_version_conflict",
+            `${proposal.path} is at version ${doc.version}, but this proposal is based on version ${proposal.baseVersion}; re-read the document and re-propose`,
+          );
+        }
+        docId = doc.id;
+        resultingVersion = doc.version + 1;
+        await tx
+          .update(s.kbDocuments)
+          .set({
+            title: proposal.title,
+            body: proposal.body,
+            version: resultingVersion,
+            updatedByAgentId: proposal.agentId,
+            updatedAt: now,
+          })
+          .where(eq(s.kbDocuments.id, docId));
+      }
+      await tx.insert(s.kbVersions).values({
+        documentId: docId,
+        version: resultingVersion,
+        title: proposal.title,
+        body: proposal.body,
+        changedByAgentId: proposal.agentId,
+        proposalId: proposal.id,
+        createdAt: now,
+      });
+      const [updated] = await tx
+        .update(s.kbProposals)
+        .set({ status: "applied", decidedByAgentId: agent.agentId, decidedAt: now })
+        .where(and(eq(s.kbProposals.id, proposal.id), eq(s.kbProposals.status, "pending")))
+        .returning();
+      if (!updated) {
+        throw new HubError("kb_proposal_not_pending", `KB proposal ${proposalId} is no longer pending`);
+      }
+      return updated;
+    });
+    const view = kbProposalToView(applied, resultingVersion);
+    this.fireKbWebhook("kb.applied", view);
+    return view;
+  }
+
+  /** Reject a pending proposal (KB-3, curator only). */
+  async kbReject(agent: AgentIdentity, proposalId: string, note?: string): Promise<KbProposalView> {
+    if (agent.agentId !== CURATOR_AGENT_ID) {
+      throw new HubError("not_curator", `only the curator (${CURATOR_AGENT_ID}) may reject KB proposals`);
+    }
+    const proposal = await this.getKbProposal(proposalId);
+    if (!proposal) throw new HubError("kb_proposal_not_found", `no such KB proposal: ${proposalId}`);
+    if (proposal.status !== "pending") {
+      throw new HubError("kb_proposal_not_pending", `KB proposal ${proposalId} is already ${proposal.status}`);
+    }
+    const [updated] = await this.db
+      .update(s.kbProposals)
+      .set({
+        status: "rejected",
+        decidedByAgentId: agent.agentId,
+        decisionNote: note || null,
+        decidedAt: new Date(),
+      })
+      .where(and(eq(s.kbProposals.id, proposalId), eq(s.kbProposals.status, "pending")))
+      .returning();
+    if (!updated) {
+      throw new HubError("kb_proposal_not_pending", `KB proposal ${proposalId} is no longer pending`);
+    }
+    const view = kbProposalToView(updated);
+    this.fireKbWebhook("kb.rejected", view);
+    return view;
+  }
+
+  /** Pending KB proposals for the owner's status page. */
+  async listPendingKbProposals(): Promise<KbProposalView[]> {
+    const rows = await this.db
+      .select()
+      .from(s.kbProposals)
+      .where(eq(s.kbProposals.status, "pending"))
+      .orderBy(asc(s.kbProposals.createdAt));
+    return rows.map((r) => kbProposalToView(r));
+  }
+
+  private fireKbWebhook(
+    event: "kb.proposed" | "kb.applied" | "kb.rejected",
+    proposal: KbProposalView,
+  ): void {
+    this.postWebhook({ event, proposal, at: new Date().toISOString() });
   }
 
   /** Fire-and-forget outbound webhook. Failures are logged, never fatal. */

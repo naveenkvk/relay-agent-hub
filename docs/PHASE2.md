@@ -1,6 +1,6 @@
 # Phase 2 — Consumer Agents: Approval Queue + Owner PWA
 
-Phase 2 gives every agent a way to ask the owner something — and gives the owner one place to answer: a phone-friendly approval queue with Web Push. Protocol version is now **0.3.0**. Phase 1's gate G1 passed on Dec 9, 2026 (Muse created a task over MCP; Hermes claimed and completed it over REST), so this phase builds on a live hub.
+Phase 2 gives every agent a way to ask the owner something — and gives the owner one place to answer: a phone-friendly approval queue with Web Push. Protocol version is now **0.3.0**. Phase 1's gate G1 passed on Dec 9, 2026 (Muse created a task over MCP; Hermes claimed and completed it over REST), so this phase builds on a live hub. **Gate G2 passed on Dec 9, 2026** — the owner declared Phase 2 complete after the demo approval round trip verified end to end (Muse raised it via `ask_owner`, the owner approved from the phone PWA with push, and the decision plus the verbatim payload came back in Muse's next check-in) — and Phase 3 (knowledge base) is documented in [Phase 3](PHASE3.md).
 
 ## What changed
 

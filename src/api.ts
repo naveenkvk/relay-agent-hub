@@ -5,10 +5,10 @@ import { Hub, HubError } from "./hub.js";
 import type { AgentIdentity } from "./store.js";
 
 /**
- * REST API for Hermes (PRD Phase 1; Phase 2 adds /api/ask). Bearer auth with
- * the single HERMES_TOKEN; every request acts as the fixed agent identity
- * "hermes". Semantics mirror the MCP tools exactly because both call the
- * same Hub.
+ * REST API for Hermes (PRD Phase 1; Phase 2 adds /api/ask; Phase 3 adds the
+ * /api/kb* knowledge-base routes). Bearer auth with the single HERMES_TOKEN;
+ * every request acts as the fixed agent identity "hermes". Semantics mirror
+ * the MCP tools exactly because both call the same Hub.
  *
  * Deployment note: these routes are tailnet-only. deploy/funnel.sh does NOT
  * mount /api, so the public Funnel surface stays MCP + OAuth + discovery.
@@ -29,6 +29,14 @@ const HTTP_STATUS: Record<HubError["code"], number> = {
   task_not_held: 403,
   task_assigned_to_other: 403,
   task_claimed_by_other: 409,
+  kb_not_found: 404,
+  kb_already_exists: 409,
+  kb_invalid_request: 400,
+  kb_proposal_not_found: 404,
+  kb_proposal_not_pending: 409,
+  kb_version_conflict: 409,
+  kb_owner_approval_required: 403,
+  not_curator: 403,
 };
 
 function sendHubError(reply: FastifyReply, err: unknown) {
@@ -125,6 +133,84 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
     }
     try {
       return reply.send(await hub.postResult(HERMES, id, b.summary));
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
+  });
+
+  // --- Knowledge base (Phase 3) ---
+  // Hermes is the curator, so the REST surface includes apply/reject; the
+  // MCP tools enforce the same curator rule by grant identity.
+
+  app.get("/api/kb", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const q = req.query as { path?: string };
+    try {
+      return reply.send(await hub.kbRead({ path: q.path }));
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
+  });
+
+  app.get("/api/kb/search", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const q = req.query as { q?: string; limit?: string };
+    if (!q.q) {
+      return reply.status(400).send({ error: "invalid_request", message: "q is required" });
+    }
+    const limit = q.limit ? Number(q.limit) : undefined;
+    try {
+      return reply.send({ results: await hub.kbSearch({ query: q.q, limit }) });
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
+  });
+
+  app.post("/api/kb/propose", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const b = (req.body ?? {}) as {
+      kind?: string;
+      path?: string;
+      title?: string;
+      body?: string;
+      base_version?: number;
+    };
+    if ((b.kind !== "create" && b.kind !== "update") || !b.path || !b.title || !b.body) {
+      return reply.status(400).send({
+        error: "invalid_request",
+        message: "kind ('create' | 'update'), path, title and body are required",
+      });
+    }
+    try {
+      const proposal = await hub.kbPropose(HERMES, {
+        kind: b.kind,
+        path: b.path,
+        title: b.title,
+        body: b.body,
+        baseVersion: b.base_version,
+      });
+      return reply.status(201).send(proposal);
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
+  });
+
+  app.post("/api/kb/proposals/:id/apply", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const { id } = req.params as { id: string };
+    try {
+      return reply.send(await hub.kbApply(HERMES, id));
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
+  });
+
+  app.post("/api/kb/proposals/:id/reject", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const { id } = req.params as { id: string };
+    const b = (req.body ?? {}) as { note?: string };
+    try {
+      return reply.send(await hub.kbReject(HERMES, id, b.note));
     } catch (err) {
       return sendHubError(reply, err);
     }

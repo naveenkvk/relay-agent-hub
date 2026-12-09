@@ -57,6 +57,45 @@ const approvalViewSchema = {
   expires_at: z.string(),
 };
 
+const kbDocViewSchema = {
+  id: z.string(),
+  path: z.string(),
+  title: z.string(),
+  body: z.string(),
+  version: z.number(),
+  trust: z.string(),
+  updated_by_agent_id: z.string(),
+  created_at: z.string(),
+  updated_at: z.string(),
+};
+
+const kbDocSummarySchema = {
+  path: z.string(),
+  title: z.string(),
+  version: z.number(),
+  trust: z.string(),
+  updated_by_agent_id: z.string(),
+  updated_at: z.string(),
+};
+
+const kbProposalViewSchema = {
+  id: z.string(),
+  agent_id: z.string(),
+  kind: z.string(),
+  path: z.string(),
+  title: z.string(),
+  body: z.string(),
+  base_version: z.number().nullable(),
+  status: z.string(),
+  decided_by_agent_id: z.string().nullable(),
+  decision_note: z.string().nullable(),
+  requires_owner_approval: z.boolean(),
+  approval_id: z.string().nullable(),
+  resulting_version: z.number().nullable(),
+  created_at: z.string(),
+  decided_at: z.string().nullable(),
+};
+
 export function buildMcpServer(hub: Hub): McpServer {
   const server = new McpServer({ name: "relay", version: PROTOCOL_VERSION });
 
@@ -91,7 +130,14 @@ export function buildMcpServer(hub: Hub): McpServer {
             action_payload: z.string().optional(),
           }),
         ),
-        kb_changes: z.array(z.object({ doc: z.string(), version: z.number(), summary: z.string() })),
+        kb_changes: z.array(
+          z.object({
+            path: z.string(),
+            version: z.number(),
+            updated_at: z.string(),
+            changed_by_agent_id: z.string(),
+          }),
+        ),
         next_kb_cursor: z.string(),
         next_check_in_by: z.string(),
       },
@@ -220,6 +266,163 @@ export function buildMcpServer(hub: Hub): McpServer {
         return {
           content: [{ type: "text" as const, text: JSON.stringify(approval) }],
           structuredContent: approval,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "kb_read",
+    {
+      title: "Read a knowledge-base document or list documents",
+      description:
+        "Read the shared knowledge base. With a path that matches a document exactly, returns the full document (title, body, version). With a path prefix (e.g. 'topics/'), or no path, lists documents with their paths, titles and versions. Pass the kb_cursor you get here into check_in to follow changes.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        path: z
+          .string()
+          .optional()
+          .describe("Exact document path (e.g. 'topics/cooking'), a namespace prefix (e.g. 'topics/'), or omitted to list everything."),
+      },
+      outputSchema: {
+        document: z.object(kbDocViewSchema).nullable(),
+        documents: z.array(z.object(kbDocSummarySchema)),
+      },
+    },
+    async (args) => {
+      try {
+        const out = await hub.kbRead({ path: args.path });
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],
+          structuredContent: out,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "kb_search",
+    {
+      title: "Search the knowledge base",
+      description:
+        "Full-text search across KB document titles and bodies, ranked (title matches weigh more). Returns each hit's path, title, a highlighted snippet, and version. Use kb_read to fetch the full document.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        query: z.string().describe("Words to search for, e.g. 'denali tour pickup'."),
+        limit: z.number().int().min(1).max(50).optional().describe("Max hits (default 10)."),
+      },
+      outputSchema: {
+        results: z.array(
+          z.object({
+            path: z.string(),
+            title: z.string(),
+            snippet: z.string(),
+            version: z.number(),
+            rank: z.number(),
+          }),
+        ),
+      },
+    },
+    async (args) => {
+      try {
+        const results = await hub.kbSearch({ query: args.query, limit: args.limit });
+        const out = { results };
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],
+          structuredContent: out,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "kb_propose",
+    {
+      title: "Propose a knowledge-base change",
+      description:
+        "Propose a new KB document (kind=create) or an edit to an existing one (kind=update, with base_version set to the version you read). Nothing changes until the curator (Hermes) applies your proposal — never assume a proposal was applied. Paths under profile/ and decisions/ are owner-only: those proposals also need the owner's approval before they can be applied.",
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        kind: z.enum(["create", "update"]),
+        path: z.string().describe("Namespace-prefixed path, e.g. 'topics/cooking' or 'profile/preferences'."),
+        title: z.string(),
+        body: z.string().describe("The full document body (for updates: the complete replacement body, not a diff)."),
+        base_version: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Updates only: the current version of the document your edit is based on."),
+      },
+      outputSchema: kbProposalViewSchema,
+    },
+    async (args, extra) => {
+      try {
+        const proposal = await hub.kbPropose(agentFrom(extra), {
+          kind: args.kind,
+          path: args.path,
+          title: args.title,
+          body: args.body,
+          baseVersion: args.base_version,
+        });
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(proposal) }],
+          structuredContent: proposal,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "kb_apply",
+    {
+      title: "Apply a knowledge-base proposal (curator only)",
+      description:
+        "Curator only (Hermes): apply a pending KB proposal, writing the document and bumping its version. Fails with a conflict if the document moved past the proposal's base_version, and with kb_owner_approval_required while an owner-only (profile/ or decisions/) proposal still awaits the owner's approval — the first such call raises the approval request in the owner's queue.",
+      annotations: { readOnlyHint: false },
+      inputSchema: { proposal_id: z.string() },
+      outputSchema: kbProposalViewSchema,
+    },
+    async (args, extra) => {
+      try {
+        const proposal = await hub.kbApply(agentFrom(extra), args.proposal_id);
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(proposal) }],
+          structuredContent: proposal,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "kb_reject",
+    {
+      title: "Reject a knowledge-base proposal (curator only)",
+      description:
+        "Curator only (Hermes): reject a pending KB proposal, with an optional note explaining why.",
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        proposal_id: z.string(),
+        note: z.string().optional(),
+      },
+      outputSchema: kbProposalViewSchema,
+    },
+    async (args, extra) => {
+      try {
+        const proposal = await hub.kbReject(agentFrom(extra), args.proposal_id, args.note);
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(proposal) }],
+          structuredContent: proposal,
         };
       } catch (err) {
         return toolError(err);

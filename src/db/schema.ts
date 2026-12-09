@@ -1,10 +1,12 @@
-import { bigint, boolean, jsonb, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
+import { bigint, boolean, customType, integer, jsonb, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
 
 /**
  * Relay schema (Postgres). Phase 1: agents, check-ins, tasks with leases,
  * results, and the OAuth 2.1 server state (clients, codes, tokens).
  * Phase 2 adds the approvals queue (AP-1..AP-6) and Web Push subscriptions
- * (NT-1).
+ * (NT-1). Phase 3 adds the knowledge base (KB-1..KB-7): documents with
+ * full-text search, a complete version history that doubles as the change
+ * feed, and the propose-then-curate proposal queue.
  */
 
 export const agents = pgTable("agents", {
@@ -128,4 +130,66 @@ export const pushSubscriptions = pgTable("push_subscriptions", {
   keys: jsonb("keys").$type<{ p256dh: string; auth: string }>().notNull(),
   deviceLabel: text("device_label"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// --- Knowledge base (Phase 3: KB-1..KB-7) ---
+
+/**
+ * Full-text index over title (weight A) + body (weight B). The column is
+ * maintained by a database trigger (see the Phase 3 migration), never by
+ * application code; bodies stay plaintext so Postgres can index them
+ * (ANALYSIS.md C8 — encryption would defeat the search).
+ */
+const tsvector = customType<{ data: string }>({ dataType: () => "tsvector" });
+
+export const kbDocuments = pgTable("kb_documents", {
+  id: text("id").primaryKey(),
+  /** Namespace-prefixed, unique: "profile/…", "decisions/…", "topics/…". */
+  path: text("path").notNull().unique(),
+  title: text("title").notNull(),
+  body: text("body").notNull(),
+  version: integer("version").notNull().default(1),
+  /** owner | curated | external */
+  trust: text("trust").notNull().default("curated"),
+  /** The agent whose content this version carries (the proposal's author). */
+  updatedByAgentId: text("updated_by_agent_id").notNull(),
+  searchVector: tsvector("search_vector"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const kbVersions = pgTable("kb_versions", {
+  /** Serial id; doubles as the change-feed sequence (KB-6). */
+  id: serial("id").primaryKey(),
+  documentId: text("document_id").notNull(),
+  version: integer("version").notNull(),
+  title: text("title").notNull(),
+  body: text("body").notNull(),
+  changedByAgentId: text("changed_by_agent_id").notNull(),
+  /** The proposal that produced this version, when applied through one. */
+  proposalId: text("proposal_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const kbProposals = pgTable("kb_proposals", {
+  id: text("id").primaryKey(),
+  agentId: text("agent_id").notNull(),
+  agentLabel: text("agent_label").notNull(),
+  /** create | update */
+  kind: text("kind").notNull(),
+  path: text("path").notNull(),
+  title: text("title").notNull(),
+  body: text("body").notNull(),
+  /** For updates: the document version the proposer based the edit on. */
+  baseVersion: integer("base_version"),
+  /** pending | applied | rejected */
+  status: text("status").notNull().default("pending"),
+  decidedByAgentId: text("decided_by_agent_id"),
+  decisionNote: text("decision_note"),
+  /** KB-7: proposals touching profile/ or decisions/ need the owner too. */
+  requiresOwnerApproval: boolean("requires_owner_approval").notNull().default(false),
+  /** The approvals-table row gating this proposal, once raised. */
+  approvalId: text("approval_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  decidedAt: timestamp("decided_at", { withTimezone: true }),
 });
