@@ -1,4 +1,5 @@
-import { bigint, boolean, customType, integer, jsonb, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { bigint, boolean, check, customType, integer, jsonb, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
 
 /**
  * Relay schema (Postgres). Phase 1: agents, check-ins, tasks with leases,
@@ -6,7 +7,10 @@ import { bigint, boolean, customType, integer, jsonb, pgTable, serial, text, tim
  * Phase 2 adds the approvals queue (AP-1..AP-6) and Web Push subscriptions
  * (NT-1). Phase 3 adds the knowledge base (KB-1..KB-7): documents with
  * full-text search, a complete version history that doubles as the change
- * feed, and the propose-then-curate proposal queue.
+ * feed, and the propose-then-curate proposal queue. Phase 4 adds
+ * orchestration: the boss lease (TK-5), delegation chains on tasks
+ * (parent/goal/hop count, TK-4/TK-6/TK-10), and the wake registry on
+ * agents (AG-1).
  */
 
 export const agents = pgTable("agents", {
@@ -14,6 +18,11 @@ export const agents = pgTable("agents", {
   label: text("label").notNull(),
   lastStatus: text("last_status"),
   lastCheckinAt: timestamp("last_checkin_at", { withTimezone: true }),
+  /** Wake registry (Phase 4): scheduled | background | local | none.
+   *  Seeded per agent id at first check-in; null until then. */
+  wakeMode: text("wake_mode"),
+  /** Expected minutes between check-ins; null = no expectation, never stale. */
+  expectedCadenceMinutes: integer("expected_cadence_minutes"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -38,6 +47,12 @@ export const tasks = pgTable("tasks", {
   leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
   resultSummary: text("result_summary"),
   resultByAgentId: text("result_by_agent_id"),
+  /** Delegation chain (Phase 4): the task this one was delegated from. */
+  parentTaskId: text("parent_task_id"),
+  /** The goal this task belongs to; the plan gate counts per goal. */
+  goalId: text("goal_id"),
+  /** Server-computed delegation depth: 0 for a root, parent + 1 otherwise. */
+  hopCount: integer("hop_count").notNull().default(0),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   completedAt: timestamp("completed_at", { withTimezone: true }),
@@ -193,3 +208,24 @@ export const kbProposals = pgTable("kb_proposals", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   decidedAt: timestamp("decided_at", { withTimezone: true }),
 });
+
+// --- Orchestration (Phase 4: TK-5) ---
+
+/**
+ * The boss lease: exactly one row (id = 1, enforced by the check
+ * constraint). Whoever holds a live lease is the boss; when it lapses, the
+ * next claimer takes over and inherits `goalBrief` — the short statement of
+ * what the previous boss was trying to achieve, so failover transfers
+ * intent, not just the title (TK-5).
+ */
+export const bossLease = pgTable(
+  "boss_lease",
+  {
+    id: integer("id").primaryKey(),
+    holderAgentId: text("holder_agent_id"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    goalBrief: text("goal_brief"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [check("boss_lease_singleton", sql`${t.id} = 1`)],
+);

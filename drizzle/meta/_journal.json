@@ -22,6 +22,13 @@
       "when": 1796828376099,
       "tag": "0002_phase3-kb",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796833510076,
+      "tag": "0003_phase4-orchestration",
+      "breakpoints": true
     }
   ]
 }

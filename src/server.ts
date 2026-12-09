@@ -64,7 +64,7 @@ export async function buildApp(
   registerApi(app, cfg, hub);
   registerOwner(app, cfg, hub, push);
 
-  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 3 }));
+  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 4 }));
   app.get("/", async () => ({ service: "relay", mcp: "/mcp", status: "/spike/status", owner: "/owner/" }));
 
   // --- MCP endpoint (Streamable HTTP, stateless, bearer-protected) ---
@@ -129,6 +129,15 @@ export async function buildApp(
           `<tr><td>${esc(c.agentLabel)}</td><td>${esc(c.agentId)}</td><td>${esc(c.status)}</td><td>${esc(c.at)}</td></tr>`,
       )
       .join("");
+    const boss = await hub.bossStatus({ agentId: "owner", agentLabel: "Owner" });
+    const roster = await hub.agentRoster();
+    const rosterRows = roster
+      .map(
+        (r) =>
+          `<tr><td>${esc(r.agent_id)}</td><td>${esc(r.last_check_in_at ?? "—")}</td><td>${esc(r.wake_mode)}</td>` +
+          `<td>${r.expected_cadence_minutes ?? "—"}</td><td>${r.stale ? "STALE" : "ok"}</td></tr>`,
+      )
+      .join("");
     const taskRows = data.tasks
       .map(
         (t) =>
@@ -150,7 +159,12 @@ export async function buildApp(
 <html><head><meta charset="utf-8"><title>Relay — status</title>
 <style>body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}table{border-collapse:collapse;width:100%;margin-bottom:2rem}td,th{border:1px solid #ccc;padding:.4rem .6rem;text-align:left}</style>
 </head><body>
-<h1>Relay — status (Phase 3)</h1>
+<h1>Relay — status (Phase 4)</h1>
+<h2>Boss lease</h2>
+<p>Holder: <strong>${boss.holder_agent_id ? esc(boss.holder_agent_id) : "none (free or expired)"}</strong>${boss.lease_expires_at ? ` — lease expires ${esc(boss.lease_expires_at)}` : ""}</p>
+<p>Goal brief: ${boss.goal_brief ? esc(boss.goal_brief) : "<em>none stored</em>"}</p>
+<h2>Agent roster (wake registry)</h2>
+<table><tr><th>Agent ID</th><th>Last check-in (UTC)</th><th>Wake mode</th><th>Expected cadence (min)</th><th>Freshness</th></tr>${rosterRows || '<tr><td colspan="5">none yet</td></tr>'}</table>
 <h2>Pending approvals (${approvals.pending.length})</h2>
 <table><tr><th>ID</th><th>Agent</th><th>Kind</th><th>Prompt</th><th>Asked (UTC)</th></tr>${approvalRows || '<tr><td colspan="5">none pending</td></tr>'}</table>
 <p>Decide on the <a href="/owner/">owner approvals page</a>.</p>

@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
-import type { RelayConfig } from "./config.js";
+import type { RelayConfig, WakeMode } from "./config.js";
 import type { RelayDb } from "./db/index.js";
 import * as s from "./db/schema.js";
 import { newId, type AgentIdentity } from "./store.js";
 
-export const PROTOCOL_VERSION = "0.4.0";
+export const PROTOCOL_VERSION = "0.5.0";
 
 /** KB paths are namespace/name: lowercase segments, at least one slash. */
 const KB_PATH_RE = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-_.]*)+$/;
@@ -23,6 +23,10 @@ export type TaskView = {
   lease_expires_at: string | null;
   result_summary: string | null;
   result_by_agent_id: string | null;
+  /** Delegation chain (Phase 4): parent task, goal, server-computed depth. */
+  parent_task_id: string | null;
+  goal_id: string | null;
+  hop_count: number;
   created_at: string;
   completed_at: string | null;
 }
@@ -128,6 +132,53 @@ export type KbChangeView = {
   changed_by_agent_id: string;
 }
 
+// --- Orchestration (Phase 4: TK-5, TK-6, TK-10, AG-1) ---
+
+export type BossView = {
+  /** The live lease holder, or null when the lease is free or expired. */
+  holder_agent_id: string | null;
+  lease_expires_at: string | null;
+  /** The stored goal brief — the failover context, readable by anyone. */
+  goal_brief: string | null;
+  you_are_boss: boolean;
+}
+
+export type BossClaimView = {
+  holder_agent_id: string;
+  lease_expires_at: string;
+  goal_brief: string | null;
+  /** True when the claim took over from a different previous holder. */
+  failover: boolean;
+  previous_holder_agent_id: string | null;
+  /** On a failover: the brief the previous holder left, so the new boss
+   *  can pick up the goal where they left off (TK-5). */
+  previous_goal_brief: string | null;
+}
+
+export type RosterEntry = {
+  agent_id: string;
+  last_check_in_at: string | null;
+  wake_mode: WakeMode;
+  expected_cadence_minutes: number | null;
+  /** True when the last check-in is older than 2× the expected cadence.
+   *  Never true when no cadence is expected. */
+  stale: boolean;
+}
+
+/**
+ * Wake-registry seed defaults by agent id (AG-1). Relay cannot wake any of
+ * these agents externally (ANALYSIS.md: no platform offers a wake
+ * mechanism) — the registry records how each agent *does* arrive, so the
+ * boss can tell a quiet agent from a missing one. WAKE_CONFIG overrides
+ * these; a value stored on the agent row wins over both.
+ */
+const WAKE_SEED_DEFAULTS: Record<string, { wakeMode: WakeMode; expectedCadenceMinutes: number | null }> = {
+  muse: { wakeMode: "scheduled", expectedCadenceMinutes: 30 },
+  dots: { wakeMode: "scheduled", expectedCadenceMinutes: null },
+  duet: { wakeMode: "background", expectedCadenceMinutes: null },
+  hermes: { wakeMode: "local", expectedCadenceMinutes: null },
+};
+
 export type CheckInResult = {
   protocol_version: string;
   paused: false;
@@ -136,6 +187,10 @@ export type CheckInResult = {
   kb_changes: KbChangeView[];
   next_kb_cursor: string;
   next_check_in_by: string;
+  /** Boss lease visibility (Phase 4, TK-5): who holds it and whether it's you. */
+  boss: { holder_agent_id: string | null; expires_at: string | null; you_are_boss: boolean };
+  /** The agent roster — present only when the caller is the current boss. */
+  agents?: RosterEntry[];
 }
 
 export class HubError extends Error {
@@ -147,6 +202,10 @@ export class HubError extends Error {
       | "task_not_held"
       | "task_assigned_to_other"
       | "task_claimed_by_other"
+      | "task_parent_not_found"
+      | "hop_limit_exceeded"
+      | "plan_gate_required"
+      | "boss_held"
       | "kb_not_found"
       | "kb_already_exists"
       | "kb_invalid_request"
@@ -165,6 +224,8 @@ type TaskRow = typeof s.tasks.$inferSelect;
 type ApprovalRow = typeof s.approvals.$inferSelect;
 type KbDocRow = typeof s.kbDocuments.$inferSelect;
 type KbProposalRow = typeof s.kbProposals.$inferSelect;
+type AgentRow = typeof s.agents.$inferSelect;
+type BossLeaseRow = typeof s.bossLease.$inferSelect;
 
 function approvalToView(row: ApprovalRow): ApprovalView {
   return {
@@ -249,6 +310,9 @@ function toView(row: TaskRow): TaskView {
     lease_expires_at: row.leaseExpiresAt?.toISOString() ?? null,
     result_summary: row.resultSummary,
     result_by_agent_id: row.resultByAgentId,
+    parent_task_id: row.parentTaskId,
+    goal_id: row.goalId,
+    hop_count: row.hopCount,
     created_at: row.createdAt.toISOString(),
     completed_at: row.completedAt?.toISOString() ?? null,
   };
@@ -274,6 +338,140 @@ export class Hub {
     return this.cfg.approvalExpiryMs ?? 24 * 3_600_000;
   }
 
+  private get bossLeaseMs(): number {
+    return this.cfg.bossLeaseMs ?? 10 * 60_000;
+  }
+
+  private get maxHops(): number {
+    return this.cfg.maxHops ?? 4;
+  }
+
+  private get planGateThreshold(): number {
+    return this.cfg.planGateThreshold ?? 3;
+  }
+
+  // --- Wake registry (Phase 4, AG-1) ---
+
+  /** The seed for an agent id: WAKE_CONFIG override over the built-in default. */
+  private wakeSeedFor(agentId: string): { wakeMode: WakeMode; expectedCadenceMinutes: number | null } {
+    const seed = WAKE_SEED_DEFAULTS[agentId] ?? { wakeMode: "none" as WakeMode, expectedCadenceMinutes: null };
+    const override = this.cfg.wakeConfig?.[agentId];
+    if (!override) return seed;
+    return {
+      wakeMode: (override.wakeMode as WakeMode | undefined) ?? seed.wakeMode,
+      expectedCadenceMinutes:
+        override.expectedCadenceMinutes !== undefined ? override.expectedCadenceMinutes : seed.expectedCadenceMinutes,
+    };
+  }
+
+  /** Effective wake info for an agent row: stored values win, else the seed. */
+  private wakeInfoFor(row: AgentRow): { wakeMode: WakeMode; expectedCadenceMinutes: number | null } {
+    if (row.wakeMode != null) {
+      return { wakeMode: row.wakeMode as WakeMode, expectedCadenceMinutes: row.expectedCadenceMinutes };
+    }
+    return this.wakeSeedFor(row.id);
+  }
+
+  /** The agent roster the boss (and the owner's status page) sees. */
+  async agentRoster(now: Date = new Date()): Promise<RosterEntry[]> {
+    const rows = await this.db.select().from(s.agents).orderBy(asc(s.agents.id));
+    return rows.map((row) => {
+      const info = this.wakeInfoFor(row);
+      const stale =
+        info.expectedCadenceMinutes != null &&
+        row.lastCheckinAt != null &&
+        now.getTime() - row.lastCheckinAt.getTime() > 2 * info.expectedCadenceMinutes * 60_000;
+      return {
+        agent_id: row.id,
+        last_check_in_at: row.lastCheckinAt?.toISOString() ?? null,
+        wake_mode: info.wakeMode,
+        expected_cadence_minutes: info.expectedCadenceMinutes,
+        stale,
+      };
+    });
+  }
+
+  // --- Boss lease (Phase 4, TK-5) ---
+  //
+  // Boss duties are held under a lease, like task claims. Any agent may
+  // claim a free or expired lease — who *should* (Muse primary, Dots
+  // backup) is policy in the agents' setup messages, not Relay enforcement.
+
+  private async getBossRow(): Promise<BossLeaseRow> {
+    const [row] = await this.db.select().from(s.bossLease).where(eq(s.bossLease.id, 1));
+    if (row) return row;
+    // Defensive: the Phase 4 migration seeds the singleton row, but a read
+    // should never fail over its absence.
+    await this.db.insert(s.bossLease).values({ id: 1 }).onConflictDoNothing();
+    const [created] = await this.db.select().from(s.bossLease).where(eq(s.bossLease.id, 1));
+    return created;
+  }
+
+  private bossLive(row: BossLeaseRow, now: Date = new Date()): boolean {
+    return row.holderAgentId != null && row.leaseExpiresAt != null && row.leaseExpiresAt > now;
+  }
+
+  async bossStatus(agent: AgentIdentity): Promise<BossView> {
+    const row = await this.getBossRow();
+    const live = this.bossLive(row);
+    return {
+      holder_agent_id: live ? row.holderAgentId : null,
+      lease_expires_at: live ? row.leaseExpiresAt!.toISOString() : null,
+      goal_brief: row.goalBrief,
+      you_are_boss: live && row.holderAgentId === agent.agentId,
+    };
+  }
+
+  /**
+   * Claim or renew the boss lease. Succeeds when the lease is free,
+   * expired, or already the caller's; fails with boss_held while another
+   * agent's lease is live. Passing goal_brief stores/updates the brief;
+   * omitting it keeps the stored one. On a takeover the response carries
+   * the previous holder and their brief (failover context, TK-5).
+   */
+  async bossClaim(agent: AgentIdentity, args: { goalBrief?: string } = {}): Promise<BossClaimView> {
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + this.bossLeaseMs);
+    const outcome = await this.db.transaction(async (tx) => {
+      await tx.insert(s.bossLease).values({ id: 1 }).onConflictDoNothing();
+      const [row] = await tx.select().from(s.bossLease).where(eq(s.bossLease.id, 1)).for("update");
+      if (this.bossLive(row, now) && row.holderAgentId !== agent.agentId) {
+        throw new HubError(
+          "boss_held",
+          `the boss lease is held by ${row.holderAgentId} until ${row.leaseExpiresAt!.toISOString()}`,
+        );
+      }
+      const previousHolder = row.holderAgentId;
+      const failover = previousHolder != null && previousHolder !== agent.agentId;
+      const previousBrief = failover ? row.goalBrief : null;
+      const brief = args.goalBrief !== undefined ? args.goalBrief : row.goalBrief;
+      await tx
+        .update(s.bossLease)
+        .set({ holderAgentId: agent.agentId, leaseExpiresAt: expiresAt, goalBrief: brief, updatedAt: now })
+        .where(eq(s.bossLease.id, 1));
+      return { failover, previousHolder: failover ? previousHolder : null, previousBrief, brief };
+    });
+    const view: BossClaimView = {
+      holder_agent_id: agent.agentId,
+      lease_expires_at: expiresAt.toISOString(),
+      goal_brief: outcome.brief,
+      failover: outcome.failover,
+      previous_holder_agent_id: outcome.previousHolder,
+      previous_goal_brief: outcome.previousBrief,
+    };
+    this.postWebhook({
+      event: "boss.claimed",
+      boss: {
+        holder_agent_id: view.holder_agent_id,
+        previous_holder_agent_id: view.previous_holder_agent_id,
+        failover: view.failover,
+        lease_expires_at: view.lease_expires_at,
+      },
+      at: now.toISOString(),
+    });
+    return view;
+  }
+
   private async releaseExpiredLeases(): Promise<void> {
     await this.db
       .update(s.tasks)
@@ -292,10 +490,22 @@ export class Hub {
   ): Promise<CheckInResult> {
     await this.releaseExpiredLeases();
     const at = new Date();
+    const wakeSeed = this.wakeSeedFor(agent.agentId);
     await this.db
       .insert(s.agents)
-      .values({ id: agent.agentId, label: agent.agentLabel })
+      .values({
+        id: agent.agentId,
+        label: agent.agentLabel,
+        wakeMode: wakeSeed.wakeMode,
+        expectedCadenceMinutes: wakeSeed.expectedCadenceMinutes,
+      })
       .onConflictDoUpdate({ target: s.agents.id, set: { label: agent.agentLabel } });
+    // Rows created before Phase 4 (or at OAuth consent) have no wake seed
+    // yet; fill it in on first check-in without overwriting a stored value.
+    await this.db
+      .update(s.agents)
+      .set({ wakeMode: wakeSeed.wakeMode, expectedCadenceMinutes: wakeSeed.expectedCadenceMinutes })
+      .where(and(eq(s.agents.id, agent.agentId), isNull(s.agents.wakeMode)));
     await this.db.insert(s.checkIns).values({
       agentId: agent.agentId,
       agentLabel: agent.agentLabel,
@@ -325,7 +535,9 @@ export class Hub {
     ];
     const answers = await this.collectAnswers(agent);
     const kb = await this.kbChangesSince(args.kb_cursor);
-    return {
+    const bossRow = await this.getBossRow();
+    const bossIsLive = this.bossLive(bossRow);
+    const result: CheckInResult = {
       protocol_version: PROTOCOL_VERSION,
       paused: false,
       tasks: visible.map((t) => ({ id: t.id, title: t.title, instructions: t.instructions })),
@@ -333,7 +545,18 @@ export class Hub {
       kb_changes: kb.changes,
       next_kb_cursor: kb.nextCursor,
       next_check_in_by: new Date(Date.now() + this.cfg.leaseMs).toISOString(),
+      boss: {
+        holder_agent_id: bossIsLive ? bossRow.holderAgentId : null,
+        expires_at: bossIsLive ? bossRow.leaseExpiresAt!.toISOString() : null,
+        you_are_boss: bossIsLive && bossRow.holderAgentId === agent.agentId,
+      },
     };
+    // Only the boss gets the roster: it is the one routing work around
+    // silent agents, and the field stays out of everyone else's reply.
+    if (result.boss.you_are_boss) {
+      result.agents = await this.agentRoster();
+    }
+    return result;
   }
 
   /** Rich task list for the REST API: actionable tasks plus tasks this agent completed. */
@@ -352,8 +575,36 @@ export class Hub {
 
   async createTask(
     agent: AgentIdentity,
-    args: { title: string; instructions: string; assigneeAgentId?: string },
+    args: {
+      title: string;
+      instructions: string;
+      assigneeAgentId?: string;
+      parentTaskId?: string;
+      goalId?: string;
+      planApprovalId?: string;
+    },
   ): Promise<TaskView> {
+    // Delegation chain (TK-4, TK-10): hop_count is server-computed from
+    // the parent, never taken from the caller, and capped at MAX_HOPS.
+    let hopCount = 0;
+    if (args.parentTaskId) {
+      const parent = await this.getTask(args.parentTaskId);
+      if (!parent) {
+        throw new HubError("task_parent_not_found", `no such parent task: ${args.parentTaskId}`);
+      }
+      hopCount = parent.hopCount + 1;
+      if (hopCount > this.maxHops) {
+        throw new HubError(
+          "hop_limit_exceeded",
+          `delegation hop limit exceeded: a child of ${args.parentTaskId} would be hop ${hopCount}, ` +
+            `but MAX_HOPS is ${this.maxHops}. Do the work instead of delegating it further.`,
+        );
+      }
+    }
+    const goalId = args.goalId?.trim() || null;
+    if (goalId) {
+      await this.enforcePlanGate(agent, goalId, args.planApprovalId);
+    }
     const now = new Date();
     const row: TaskRow = {
       id: newId("tsk"),
@@ -366,6 +617,9 @@ export class Hub {
       leaseExpiresAt: null,
       resultSummary: null,
       resultByAgentId: null,
+      parentTaskId: args.parentTaskId ?? null,
+      goalId,
+      hopCount,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -374,6 +628,54 @@ export class Hub {
     const view = toView(row);
     this.fireWebhook("task.created", view);
     return view;
+  }
+
+  /**
+   * The plan gate (TK-6). Tasks under a goal fan out freely until
+   * PLAN_GATE_THRESHOLD of them are open or claimed at once; past that,
+   * creating another requires an owner-approved plan: an approval the
+   * *same agent* raised with ask_owner (kind "approval", status approved)
+   * whose action_payload names the goal. The documented payload convention
+   * is the plan text beginning "PLAN for goal <goal_id>:". One qualifying
+   * approval covers further creations for that goal while it stays
+   * approved. Root tasks (no goal) are never gated.
+   */
+  private async enforcePlanGate(
+    agent: AgentIdentity,
+    goalId: string,
+    planApprovalId?: string,
+  ): Promise<void> {
+    const [{ count }] = await this.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(s.tasks)
+      .where(and(eq(s.tasks.goalId, goalId), inArray(s.tasks.status, ["open", "claimed"])));
+    if (count < this.planGateThreshold) return;
+    if (planApprovalId) {
+      await this.expireApprovals();
+      const [appr] = await this.db.select().from(s.approvals).where(eq(s.approvals.id, planApprovalId));
+      if (
+        appr &&
+        appr.agentId === agent.agentId &&
+        appr.kind === "approval" &&
+        appr.status === "approved" &&
+        appr.actionPayload != null &&
+        appr.actionPayload.includes(goalId)
+      ) {
+        return;
+      }
+    }
+    this.postWebhook({
+      event: "plan_gate.required",
+      plan_gate: { goal_id: goalId, agent_id: agent.agentId, open_or_claimed: count, threshold: this.planGateThreshold },
+      at: new Date().toISOString(),
+    });
+    throw new HubError(
+      "plan_gate_required",
+      `goal "${goalId}" already has ${count} open or claimed tasks (plan gate threshold is ` +
+        `${this.planGateThreshold}). Raise the plan with ask_owner (kind "approval", action_payload ` +
+        `beginning "PLAN for goal ${goalId}:") and pass the approval's id as plan_approval_id once ` +
+        "the owner approves it.",
+    );
   }
 
   async claimTask(agent: AgentIdentity, taskId: string): Promise<TaskView> {

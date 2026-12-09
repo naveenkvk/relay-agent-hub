@@ -33,8 +33,27 @@ const taskViewSchema = {
   lease_expires_at: z.string().nullable(),
   result_summary: z.string().nullable(),
   result_by_agent_id: z.string().nullable(),
+  parent_task_id: z.string().nullable(),
+  goal_id: z.string().nullable(),
+  hop_count: z.number(),
   created_at: z.string(),
   completed_at: z.string().nullable(),
+};
+
+const bossStatusSchema = {
+  holder_agent_id: z.string().nullable(),
+  lease_expires_at: z.string().nullable(),
+  goal_brief: z.string().nullable(),
+  you_are_boss: z.boolean(),
+};
+
+const bossClaimSchema = {
+  holder_agent_id: z.string(),
+  lease_expires_at: z.string(),
+  goal_brief: z.string().nullable(),
+  failover: z.boolean(),
+  previous_holder_agent_id: z.string().nullable(),
+  previous_goal_brief: z.string().nullable(),
 };
 
 const approvalViewSchema = {
@@ -140,6 +159,22 @@ export function buildMcpServer(hub: Hub): McpServer {
         ),
         next_kb_cursor: z.string(),
         next_check_in_by: z.string(),
+        boss: z.object({
+          holder_agent_id: z.string().nullable(),
+          expires_at: z.string().nullable(),
+          you_are_boss: z.boolean(),
+        }),
+        agents: z
+          .array(
+            z.object({
+              agent_id: z.string(),
+              last_check_in_at: z.string().nullable(),
+              wake_mode: z.string(),
+              expected_cadence_minutes: z.number().nullable(),
+              stale: z.boolean(),
+            }),
+          )
+          .optional(),
       },
     },
     async (args, extra) => {
@@ -152,16 +187,73 @@ export function buildMcpServer(hub: Hub): McpServer {
   );
 
   server.registerTool(
+    "boss_status",
+    {
+      title: "Read the boss lease",
+      description:
+        "Who currently holds the boss lease, when it expires, and the stored goal brief (the failover context the last boss left). Read-only; check_in also carries the holder and whether it's you.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {},
+      outputSchema: bossStatusSchema,
+    },
+    async (_args, extra) => {
+      try {
+        const out = await hub.bossStatus(agentFrom(extra));
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(out) }],
+          structuredContent: out,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "boss_claim",
+    {
+      title: "Claim or renew the boss lease",
+      description:
+        "Take or renew the boss lease (default 10 minutes). Succeeds when the lease is free, expired, or already yours; fails with boss_held while another agent's lease is live. Pass goal_brief to store what you are working toward — on a takeover, the response returns the previous holder's brief so you can pick up their goal.",
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        goal_brief: z
+          .string()
+          .optional()
+          .describe("Short statement of the current goal, stored for a failover boss. Omit to keep the stored brief."),
+      },
+      outputSchema: bossClaimSchema,
+    },
+    async (args, extra) => {
+      try {
+        const out = await hub.bossClaim(agentFrom(extra), { goalBrief: args.goal_brief });
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(out) }],
+          structuredContent: out,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
     "create_task",
     {
       title: "Create a task in Relay",
       description:
-        "Create a task for yourself or another agent. Optionally name the assignee; unassigned tasks are visible to every agent until one claims them.",
+        "Create a task for yourself or another agent. Optionally name the assignee; unassigned tasks are visible to every agent until one claims them. Delegation: pass parent_task_id to make this a subtask (Relay computes its hop_count; creation fails past the hop limit) and goal_id to group it under a goal — once a goal has several open tasks, further creation needs an owner-approved plan (plan_approval_id).",
       annotations: { readOnlyHint: false },
       inputSchema: {
         title: z.string(),
         instructions: z.string().describe("What to do, in enough detail for another agent to act on it."),
         assignee_agent_id: z.string().optional().describe("Agent id the task is reserved for, e.g. hermes."),
+        parent_task_id: z.string().optional().describe("The task this one is delegated from, if any."),
+        goal_id: z.string().optional().describe("The goal this task belongs to, if any."),
+        plan_approval_id: z
+          .string()
+          .optional()
+          .describe("An owner-approved plan approval (from ask_owner) naming this task's goal_id; required once the goal hits the plan gate."),
       },
       outputSchema: taskViewSchema,
     },
@@ -171,6 +263,9 @@ export function buildMcpServer(hub: Hub): McpServer {
           title: args.title,
           instructions: args.instructions,
           assigneeAgentId: args.assignee_agent_id,
+          parentTaskId: args.parent_task_id,
+          goalId: args.goal_id,
+          planApprovalId: args.plan_approval_id,
         });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(task) }],

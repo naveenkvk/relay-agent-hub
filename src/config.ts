@@ -28,6 +28,45 @@ export interface RelayConfig {
   ownerSessionSecret?: string;
   /** Owner-UI session cookie lifetime in days (OWNER_SESSION_DAYS, default 90). */
   ownerSessionDays?: number;
+  /** Boss lease length in milliseconds (BOSS_LEASE_MINUTES, default 10). */
+  bossLeaseMs?: number;
+  /** Max delegation depth for tasks (MAX_HOPS, default 4). */
+  maxHops?: number;
+  /** Open/claimed tasks per goal before the plan gate engages (PLAN_GATE_THRESHOLD, default 3). */
+  planGateThreshold?: number;
+  /**
+   * Wake-registry overrides from WAKE_CONFIG (JSON object keyed by agent id:
+   * `{ "dots": { "wake_mode": "scheduled", "expected_cadence_minutes": 45 } }`).
+   * Overrides the per-agent seed defaults; stored agent rows win over both.
+   */
+  wakeConfig?: Record<string, { wakeMode?: string; expectedCadenceMinutes?: number | null }>;
+}
+
+export const WAKE_MODES = ["scheduled", "background", "local", "none"] as const;
+export type WakeMode = (typeof WAKE_MODES)[number];
+
+function parseWakeConfig(raw: string | undefined): RelayConfig["wakeConfig"] {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, { wake_mode?: unknown; expected_cadence_minutes?: unknown }>;
+    const out: NonNullable<RelayConfig["wakeConfig"]> = {};
+    for (const [agentId, v] of Object.entries(parsed)) {
+      if (!v || typeof v !== "object") continue;
+      const entry: { wakeMode?: string; expectedCadenceMinutes?: number | null } = {};
+      if (typeof v.wake_mode === "string" && (WAKE_MODES as readonly string[]).includes(v.wake_mode)) {
+        entry.wakeMode = v.wake_mode;
+      }
+      if (typeof v.expected_cadence_minutes === "number" && v.expected_cadence_minutes > 0) {
+        entry.expectedCadenceMinutes = Math.floor(v.expected_cadence_minutes);
+      } else if (v.expected_cadence_minutes === null) {
+        entry.expectedCadenceMinutes = null;
+      }
+      out[agentId] = entry;
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
 }
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig {
@@ -40,6 +79,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig
   const leaseMinutes = Number(env.TASK_LEASE_MINUTES ?? 30);
   const approvalExpiryHours = Number(env.APPROVAL_EXPIRY_HOURS ?? 24);
   const ownerSessionDays = Number(env.OWNER_SESSION_DAYS ?? 90);
+  const bossLeaseMinutes = Number(env.BOSS_LEASE_MINUTES ?? 10);
+  const maxHops = Number(env.MAX_HOPS ?? 4);
+  const planGateThreshold = Number(env.PLAN_GATE_THRESHOLD ?? 3);
   return {
     publicUrl,
     port,
@@ -55,5 +97,11 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig
     vapidSubject: env.VAPID_SUBJECT || undefined,
     ownerSessionSecret: env.OWNER_SESSION_SECRET || undefined,
     ownerSessionDays: Number.isFinite(ownerSessionDays) && ownerSessionDays > 0 ? ownerSessionDays : 90,
+    bossLeaseMs:
+      (Number.isFinite(bossLeaseMinutes) && bossLeaseMinutes > 0 ? bossLeaseMinutes : 10) * 60_000,
+    maxHops: Number.isFinite(maxHops) && maxHops >= 0 ? Math.floor(maxHops) : 4,
+    planGateThreshold:
+      Number.isFinite(planGateThreshold) && planGateThreshold >= 0 ? Math.floor(planGateThreshold) : 3,
+    wakeConfig: parseWakeConfig(env.WAKE_CONFIG),
   };
 }

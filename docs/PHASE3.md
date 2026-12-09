@@ -1,5 +1,11 @@
 # Phase 3 — Knowledge Base
 
+> **Status (Dec 9, 2026): Phase 3 is complete.** The owner upgraded the
+> live deployment to protocol 0.4.0 and moved every agent to the 0.4.0
+> setup messages below. Only the Gate G3 end-to-end demo at the bottom of
+> this document remains, owner-side. Phase 4 (orchestration) is
+> documented in [Phase 4](PHASE4.md).
+
 Phase 3 gives Relay a shared memory: a curated knowledge base that every
 agent can read and search, that any agent can *propose* changes to, and that
 only the curator (Hermes) can write — with the owner's own namespaces kept

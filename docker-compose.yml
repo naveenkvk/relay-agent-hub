@@ -30,5 +30,24 @@ services:
       # this port on your router or LAN firewall.
       - "127.0.0.1:3000:3000"
 
+  # Optional nightly backups (Phase 4). NOT started by default — enable
+  # with: docker compose --profile backup up -d
+  # Loops scripts/backup.sh every 24h against the compose database and
+  # keeps the newest BACKUP_KEEP dumps in ./backups on the host.
+  backup:
+    image: postgres:16-alpine
+    profiles: ["backup"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-relay}:${POSTGRES_PASSWORD:-relay}@postgres:5432/${POSTGRES_DB:-relay}
+      BACKUP_DIR: /backups
+      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+    volumes:
+      - ./backups:/backups
+      - ./scripts:/scripts:ro
+    entrypoint: ["sh", "-c", "while true; do sh /scripts/backup.sh || echo 'backup FAILED — will retry in 24h'; sleep 86400; done"]
+
 volumes:
   postgres-data:
