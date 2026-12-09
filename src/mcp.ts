@@ -36,6 +36,8 @@ const taskViewSchema = {
   parent_task_id: z.string().nullable(),
   goal_id: z.string().nullable(),
   hop_count: z.number(),
+  replay_of: z.string().nullable(),
+  replayed_as: z.string().nullable(),
   created_at: z.string(),
   completed_at: z.string().nullable(),
 };
@@ -68,6 +70,9 @@ const approvalViewSchema = {
   default_option: z.string().nullable(),
   action_payload: z.string().nullable(),
   action_hash: z.string().nullable(),
+  category: z.string().nullable(),
+  auto_approved: z.boolean(),
+  approval_rule_id: z.number().nullable(),
   status: z.string(),
   decision: z.string().nullable(),
   note: z.string().nullable(),
@@ -131,6 +136,7 @@ export function buildMcpServer(hub: Hub): McpServer {
           .object({
             remaining_pct: z.number().optional(),
             resets_at: z.string().optional(),
+            units: z.number().optional().describe("Usage units consumed since your last check-in, counted against a daily usage cap when the owner set one."),
           })
           .optional(),
         kb_cursor: z.string().optional(),
@@ -174,6 +180,17 @@ export function buildMcpServer(hub: Hub): McpServer {
               stale: z.boolean(),
             }),
           )
+          .optional(),
+        budget: z
+          .object({
+            agent_id: z.string(),
+            daily_task_cap: z.number().nullable(),
+            daily_usage_cap: z.number().nullable(),
+            tasks_completed_today: z.number(),
+            usage_units_today: z.number(),
+            capped: z.boolean(),
+            resets_at: z.string(),
+          })
           .optional(),
       },
     },
@@ -344,6 +361,10 @@ export function buildMcpServer(hub: Hub): McpServer {
           .string()
           .optional()
           .describe("For approvals: the exact payload to execute if approved (the message to send, the command to run)."),
+        category: z
+          .string()
+          .optional()
+          .describe("For approvals: a low-risk category label. If the owner set an approval rule for your agent + this exact category, the approval is auto-approved (still hash-bound) and returned in your next check_in."),
       },
       outputSchema: approvalViewSchema,
     },
@@ -357,6 +378,7 @@ export function buildMcpServer(hub: Hub): McpServer {
           defaultOption: args.default_option,
           taskId: args.task_id,
           actionPayload: args.action_payload,
+          category: args.category,
         });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(approval) }],
@@ -518,6 +540,119 @@ export function buildMcpServer(hub: Hub): McpServer {
         return {
           content: [{ type: "text" as const, text: JSON.stringify(proposal) }],
           structuredContent: proposal,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_agents",
+    {
+      title: "List agents with track records (boss view)",
+      description:
+        "Every agent with its wake-registry entry plus track-record stats computed from task history: completed/success/failure counts and average completion time in minutes, ranked most completions first, then fastest. Use it to route by track record and speed. Relay records no cost data, so there is no price ranking.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {},
+      outputSchema: {
+        agents: z.array(
+          z.object({
+            agent_id: z.string(),
+            last_check_in_at: z.string().nullable(),
+            wake_mode: z.string(),
+            expected_cadence_minutes: z.number().nullable(),
+            stale: z.boolean(),
+            completed_count: z.number(),
+            success_count: z.number(),
+            failure_count: z.number(),
+            avg_completion_minutes: z.number().nullable(),
+          }),
+        ),
+      },
+    },
+    async (_args, extra) => {
+      try {
+        void agentFrom(extra);
+        const agents = await hub.listAgentsWithStats();
+        const out = { agents };
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],
+          structuredContent: out,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "replay_task",
+    {
+      title: "Replay a finished task",
+      description:
+        "Clone a done task with its original title and instructions as a new open task, optionally assigned to a different agent. The clone's replay_of points at the original; the original's replayed_as points at the latest clone. Parent/goal linkage resets (no parent, no goal, hop 0). Fails with task_not_done for a task that is not finished.",
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        task_id: z.string(),
+        assignee_agent_id: z.string().optional().describe("Agent to assign the replay to; defaults to the original assignee (or whoever completed it)."),
+      },
+      outputSchema: taskViewSchema,
+    },
+    async (args, extra) => {
+      try {
+        const task = await hub.replayTask(agentFrom(extra), args.task_id, { assigneeAgentId: args.assignee_agent_id });
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(task) }],
+          structuredContent: task,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "kb_hygiene",
+    {
+      title: "Knowledge-base hygiene report",
+      description:
+        "Read-only report for the curator and boss: KB documents not updated within the stale threshold (default 90 days, or stale_days) and pending proposals that conflict with the current document (stale base_version, create-over-existing, or multiple pending proposals for one path). Never edits or deletes anything.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        stale_days: z.number().int().positive().optional().describe("Staleness threshold in days (default: server KB_STALE_DAYS, 90)."),
+      },
+      outputSchema: {
+        generated_at: z.string(),
+        stale_threshold_days: z.number(),
+        stale: z.array(
+          z.object({
+            path: z.string(),
+            title: z.string(),
+            version: z.number(),
+            updated_at: z.string(),
+            age_days: z.number(),
+          }),
+        ),
+        conflicting: z.array(
+          z.object({
+            path: z.string(),
+            proposal_id: z.string(),
+            proposer_agent_id: z.string(),
+            kind: z.string(),
+            base_version: z.number().nullable(),
+            current_version: z.number().nullable(),
+            reason: z.string(),
+          }),
+        ),
+      },
+    },
+    async (args) => {
+      try {
+        const out = await hub.kbHygiene({ staleDays: args.stale_days });
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],
+          structuredContent: out,
         };
       } catch (err) {
         return toolError(err);

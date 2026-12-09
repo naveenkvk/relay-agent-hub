@@ -42,6 +42,9 @@ const HTTP_STATUS: Record<HubError["code"], number> = {
   kb_version_conflict: 409,
   kb_owner_approval_required: 403,
   not_curator: 403,
+  task_not_done: 409,
+  agent_capped: 429,
+  approval_rule_invalid: 400,
 };
 
 function sendHubError(reply: FastifyReply, err: unknown) {
@@ -122,6 +125,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       default_option?: string;
       task_id?: string;
       action_payload?: string;
+      category?: string;
     };
     if ((b.kind !== "question" && b.kind !== "approval") || !b.prompt) {
       return reply
@@ -136,6 +140,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       defaultOption: b.default_option,
       taskId: b.task_id,
       actionPayload: b.action_payload,
+      category: b.category,
     });
     return reply.status(201).send(approval);
   });
@@ -148,6 +153,31 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
     } catch (err) {
       return sendHubError(reply, err);
     }
+  });
+
+  // Replay (Phase 5): clone a finished task as a new open task.
+  app.post("/api/tasks/:id/replay", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const { id } = req.params as { id: string };
+    const b = (req.body ?? {}) as { assignee_agent_id?: string };
+    try {
+      return reply.status(201).send(await hub.replayTask(HERMES, id, { assigneeAgentId: b.assignee_agent_id }));
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
+  });
+
+  // Track-record stats for routing (Phase 5, wishlist #1).
+  app.get("/api/agents", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    return reply.send({ agents: await hub.listAgentsWithStats() });
+  });
+
+  // Budget caps (Phase 5): read-only over REST; the owner sets caps on /owner/.
+  app.get("/api/budget", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const state = await hub.budgetState(HERMES.agentId);
+    return reply.send({ agent_id: HERMES.agentId, budget: state, caps: await hub.listAgentCaps() });
   });
 
   app.post("/api/tasks/:id/result", async (req, reply) => {
@@ -190,6 +220,14 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
     } catch (err) {
       return sendHubError(reply, err);
     }
+  });
+
+  // KB hygiene report (Phase 5): stale + conflicting, read-only.
+  app.get("/api/kb/hygiene", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const q = req.query as { stale_days?: string };
+    const staleDays = q.stale_days ? Number(q.stale_days) : undefined;
+    return reply.send(await hub.kbHygiene({ staleDays }));
   });
 
   app.post("/api/kb/propose", async (req, reply) => {

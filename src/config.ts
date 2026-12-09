@@ -40,6 +40,8 @@ export interface RelayConfig {
    * Overrides the per-agent seed defaults; stored agent rows win over both.
    */
   wakeConfig?: Record<string, { wakeMode?: string; expectedCadenceMinutes?: number | null }>;
+  /** KB documents not updated within this many days are stale (KB_STALE_DAYS, default 90; Phase 5). */
+  kbStaleDays?: number;
 }
 
 export const WAKE_MODES = ["scheduled", "background", "local", "none"] as const;
@@ -103,5 +105,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig
     planGateThreshold:
       Number.isFinite(planGateThreshold) && planGateThreshold >= 0 ? Math.floor(planGateThreshold) : 3,
     wakeConfig: parseWakeConfig(env.WAKE_CONFIG),
+    kbStaleDays: (() => {
+      const n = Number(env.KB_STALE_DAYS ?? 90);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 90;
+    })(),
   };
 }

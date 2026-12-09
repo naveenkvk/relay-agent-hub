@@ -29,6 +29,13 @@
       "when": 1796833510076,
       "tag": "0003_phase4-orchestration",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796845639002,
+      "tag": "0004_phase5-wishlist",
+      "breakpoints": true
     }
   ]
 }

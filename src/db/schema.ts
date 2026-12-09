@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { bigint, boolean, check, customType, integer, jsonb, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, customType, integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
 
 /**
  * Relay schema (Postgres). Phase 1: agents, check-ins, tasks with leases,
@@ -10,7 +10,9 @@ import { bigint, boolean, check, customType, integer, jsonb, pgTable, serial, te
  * feed, and the propose-then-curate proposal queue. Phase 4 adds
  * orchestration: the boss lease (TK-5), delegation chains on tasks
  * (parent/goal/hop count, TK-4/TK-6/TK-10), and the wake registry on
- * agents (AG-1).
+ * agents (AG-1). Phase 5 adds the wishlist tranche: approval rules
+ * (AP-5), task replay links, the append-only audit log (ST-4), and
+ * per-agent budget caps.
  */
 
 export const agents = pgTable("agents", {
@@ -53,6 +55,10 @@ export const tasks = pgTable("tasks", {
   goalId: text("goal_id"),
   /** Server-computed delegation depth: 0 for a root, parent + 1 otherwise. */
   hopCount: integer("hop_count").notNull().default(0),
+  /** Replay links (Phase 5, wishlist #5): the finished task this one clones. */
+  replayOf: text("replay_of"),
+  /** The most recent replay clone of this task, when one exists. */
+  replayedAs: text("replayed_as"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   completedAt: timestamp("completed_at", { withTimezone: true }),
@@ -121,6 +127,12 @@ export const approvals = pgTable("approvals", {
   /** Choices offered to the owner for a question (AP-1). */
   options: jsonb("options").$type<string[]>(),
   defaultOption: text("default_option"),
+  /** Owner-set category for approval rules (Phase 5, AP-5); null = uncategorised, never auto-approved. */
+  category: text("category"),
+  /** True when an approval rule auto-approved this item (Phase 5, AP-5). */
+  autoApproved: boolean("auto_approved").notNull().default(false),
+  /** The approval rule that auto-approved this item, when one did. */
+  approvalRuleId: integer("approval_rule_id"),
   /** For kind=approval: the exact action the agent wants to execute (AP-6). */
   actionPayload: text("action_payload"),
   /** SHA-256 hex of action_payload; the approval binds to this hash. */
@@ -207,6 +219,55 @@ export const kbProposals = pgTable("kb_proposals", {
   approvalId: text("approval_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   decidedAt: timestamp("decided_at", { withTimezone: true }),
+});
+
+// --- Wishlist tranche (Phase 5) ---
+
+/**
+ * Approval rules (AP-5): the owner declares that approvals raised by one
+ * agent in exactly one category are low-risk enough to auto-approve.
+ * Matching is exact on (agent_id, category); the AP-6 payload hash is
+ * still computed and stored for every auto-approved item.
+ */
+export const approvalRules = pgTable(
+  "approval_rules",
+  {
+    id: serial("id").primaryKey(),
+    agentId: text("agent_id").notNull(),
+    category: text("category").notNull(),
+    enabled: boolean("enabled").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("approval_rules_agent_category_idx").on(t.agentId, t.category)],
+);
+
+/**
+ * Per-agent daily budget caps (wishlist #8). A null cap means unlimited
+ * on that dimension. `capNotifiedOn` (a UTC date, YYYY-MM-DD) records the
+ * day the owner was last notified about this agent hitting a cap, so the
+ * notification fires once per day per agent, not on every check-in.
+ */
+export const agentCaps = pgTable("agent_caps", {
+  agentId: text("agent_id").primaryKey(),
+  dailyTaskCap: integer("daily_task_cap"),
+  dailyUsageCap: integer("daily_usage_cap"),
+  capNotifiedOn: text("cap_notified_on"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * Append-only audit log (ST-4, surfaced in Phase 5): auto-approvals,
+ * task replays and budget-cap hits land here, with the links the owner's
+ * audit timeline renders. Application code only ever inserts.
+ */
+export const auditEvents = pgTable("audit_events", {
+  id: serial("id").primaryKey(),
+  actorAgentId: text("actor_agent_id").notNull(),
+  action: text("action").notNull(),
+  target: text("target").notNull(),
+  detail: jsonb("detail"),
+  at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
 });
 
 // --- Orchestration (Phase 4: TK-5) ---

@@ -39,6 +39,11 @@ export async function buildApp(
   const push = new PushService(db, cfg, (msg) => app.log.warn(msg), opts?.pushSender);
   const hub = new Hub(db, cfg, (msg) => app.log.warn(msg), {
     onApprovalRequested: (approval) => push.notifyApprovalRequested(approval),
+    onBudgetCapReached: (cap) =>
+      push.notifyOwner(
+        "Relay: budget cap reached",
+        `${cap.agent_id} hit its daily cap (${cap.tasks_completed_today} tasks, ${cap.usage_units_today} usage units today) and is paused until ${cap.resets_at}.`,
+      ),
   });
   app.addHook("onClose", async () => {
     await pool.end();
@@ -64,7 +69,7 @@ export async function buildApp(
   registerApi(app, cfg, hub);
   registerOwner(app, cfg, hub, push);
 
-  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 4 }));
+  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 5 }));
   app.get("/", async () => ({ service: "relay", mcp: "/mcp", status: "/spike/status", owner: "/owner/" }));
 
   // --- MCP endpoint (Streamable HTTP, stateless, bearer-protected) ---
@@ -129,6 +134,15 @@ export async function buildApp(
           `<tr><td>${esc(c.agentLabel)}</td><td>${esc(c.agentId)}</td><td>${esc(c.status)}</td><td>${esc(c.at)}</td></tr>`,
       )
       .join("");
+    const auditEvents = await hub.listAuditEvents(50);
+    const auditRows = auditEvents
+      .map(
+        (e) =>
+          `<tr><td>${esc(e.at)}</td><td>${esc(e.actor_agent_id)}</td><td>${esc(e.action)}</td><td>${esc(e.target)}</td><td>${esc(e.detail ? JSON.stringify(e.detail) : "")}</td></tr>`,
+      )
+      .join("");
+    const rules = await hub.listApprovalRules();
+    const caps = await hub.listAgentCaps();
     const boss = await hub.bossStatus({ agentId: "owner", agentLabel: "Owner" });
     const roster = await hub.agentRoster();
     const rosterRows = roster
@@ -141,7 +155,7 @@ export async function buildApp(
     const taskRows = data.tasks
       .map(
         (t) =>
-          `<tr><td>${esc(t.id)}</td><td>${esc(t.title)}</td><td>${esc(t.status)}</td>` +
+          `<tr><td>${esc(t.id)}</td><td>${esc(t.title)}${t.replayOf ? ` (replay of ${esc(t.replayOf)})` : ""}${t.replayedAs ? ` (replayed as ${esc(t.replayedAs)})` : ""}</td><td>${esc(t.status)}</td>` +
           `<td>${esc(t.assigneeAgentId ?? "—")}</td><td>${esc(t.leaseOwnerAgentId ?? "—")}</td>` +
           `<td>${esc(t.leaseExpiresAt?.toISOString() ?? "—")}</td><td>${esc(t.createdByAgentId)}</td></tr>`,
       )
@@ -159,7 +173,13 @@ export async function buildApp(
 <html><head><meta charset="utf-8"><title>Relay — status</title>
 <style>body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}table{border-collapse:collapse;width:100%;margin-bottom:2rem}td,th{border:1px solid #ccc;padding:.4rem .6rem;text-align:left}</style>
 </head><body>
-<h1>Relay — status (Phase 4)</h1>
+<h1>Relay — status (Phase 5)</h1>
+<h2>Audit timeline (Phase 5)</h2>
+<table><tr><th>At (UTC)</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr>${auditRows || '<tr><td colspan="5">none yet</td></tr>'}</table>
+<h2>Approval rules &amp; budget caps (Phase 5)</h2>
+<p>Approval rules: ${rules.length ? esc(rules.map((r) => `#${r.id} ${r.agent_id}/${r.category}${r.enabled ? "" : " (disabled)"}`).join(", ")) : "none"}<br>
+Budget caps: ${caps.length ? esc(caps.map((c) => `${c.agent_id}: tasks ${c.daily_task_cap ?? "∞"}/day, usage ${c.daily_usage_cap ?? "∞"}/day${c.capped ? " — CAPPED" : ""}`).join(", ")) : "none"}<br>
+Set them on the <a href="/owner/">owner page</a>.</p>
 <h2>Boss lease</h2>
 <p>Holder: <strong>${boss.holder_agent_id ? esc(boss.holder_agent_id) : "none (free or expired)"}</strong>${boss.lease_expires_at ? ` — lease expires ${esc(boss.lease_expires_at)}` : ""}</p>
 <p>Goal brief: ${boss.goal_brief ? esc(boss.goal_brief) : "<em>none stored</em>"}</p>

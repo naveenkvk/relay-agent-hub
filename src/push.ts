@@ -81,6 +81,32 @@ export class PushService {
     return rows.length;
   }
 
+  /** Generic owner notification (Phase 5: budget caps). Same delivery path as approvals. */
+  notifyOwner(title: string, body: string): void {
+    if (!this.sendFn) return;
+    const send = this.sendFn;
+    void (async () => {
+      try {
+        const subs = await this.db.select().from(s.pushSubscriptions);
+        const payload = JSON.stringify({ title, body, url: "/owner/" });
+        for (const sub of subs) {
+          try {
+            await send({ endpoint: sub.endpoint, keys: sub.keys }, payload);
+          } catch (err) {
+            const code = statusCodeOf(err);
+            if (code === 404 || code === 410) {
+              await this.db.delete(s.pushSubscriptions).where(eq(s.pushSubscriptions.endpoint, sub.endpoint));
+            } else {
+              this.log(`push to ${sub.endpoint} failed: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        }
+      } catch (err) {
+        this.log(`push notify failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    })();
+  }
+
   /**
    * Notify every subscribed device that an agent is waiting on the owner.
    * Fire-and-forget: failures are logged, dead subscriptions (404/410 from

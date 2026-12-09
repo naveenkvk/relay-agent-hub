@@ -211,7 +211,7 @@ afterAll(async () => {
 });
 
 describe("KB tool surface", () => {
-  it("exposes the five KB tools with the right annotations, at protocol 0.5.0", async () => {
+  it("exposes the five KB tools with the right annotations, at protocol 0.6.0", async () => {
     const client = await mcpClient((await getTokens("agent-a")).access_token);
     try {
       const tools = await client.listTools();
@@ -225,7 +225,7 @@ describe("KB tool surface", () => {
         expect(byName.get(name)!.annotations?.readOnlyHint).toBe(false);
       }
       const probe = await call(client, "check_in", { status: "idle" });
-      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.5.0");
+      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.6.0");
       // A first check-in establishes the cursor and returns no backlog.
       expect((probe.structured as { kb_changes: unknown[] }).kb_changes).toEqual([]);
       expect(typeof (probe.structured as { next_kb_cursor: string }).next_kb_cursor).toBe("string");
@@ -535,7 +535,7 @@ describe("change feed at check-in (KB-6)", () => {
       });
       expect(rest.status).toBe(200);
       const ci = await rest.json();
-      expect(ci.protocol_version).toBe("0.5.0");
+      expect(ci.protocol_version).toBe("0.6.0");
       expect((ci.kb_changes as { path: string }[]).some((c) => c.path === "topics/feed-test")).toBe(true);
     } finally {
       await a.close();

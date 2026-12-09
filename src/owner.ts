@@ -2,7 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { RelayConfig } from "./config.js";
-import { Hub, type ApprovalView } from "./hub.js";
+import { Hub, type AgentCapView, type ApprovalRuleView, type ApprovalView } from "./hub.js";
 import type { PushService } from "./push.js";
 
 /**
@@ -237,7 +237,46 @@ function decidedRow(a: ApprovalView): string {
   return `<tr><td>${esc(a.agent_label)}</td><td>${esc(a.kind)}</td><td>${esc(a.prompt)}</td><td>${esc(what)}${a.note ? ` — ${esc(a.note)}` : ""}</td><td>${esc(a.decided_at ?? "")}</td></tr>`;
 }
 
-function renderPage(pending: ApprovalView[], decided: ApprovalView[], pushEnabled: boolean, pushKey: boolean): string {
+function phase5Section(rules: ApprovalRuleView[], caps: AgentCapView[]): string {
+  const ruleRows = rules
+    .map(
+      (r) =>
+        `<tr><td>${r.id}</td><td>${esc(r.agent_id)}</td><td>${esc(r.category)}</td><td>${r.enabled ? "enabled" : "disabled"}</td>` +
+        `<td><form method="post" action="/owner/rules/delete"><input type="hidden" name="id" value="${r.id}"><button type="submit">Delete</button></form></td></tr>`,
+    )
+    .join("");
+  const capRows = caps
+    .map(
+      (c) =>
+        `<tr><td>${esc(c.agent_id)}</td><td>${c.daily_task_cap ?? "—"}</td><td>${c.daily_usage_cap ?? "—"}</td>` +
+        `<td>${c.tasks_completed_today}</td><td>${c.usage_units_today}</td><td>${c.capped ? "CAPPED until " + esc(c.resets_at) : "ok"}</td></tr>`,
+    )
+    .join("");
+  return `<h2>Approval rules (auto-approve, AP-5)</h2>
+<p class="meta">An enabled rule auto-approves approval requests from exactly that agent in exactly that category. The payload hash still binds (AP-6) and every auto-approval is audit-logged. Questions are never auto-approved.</p>
+<table><tr><th>ID</th><th>Agent</th><th>Category</th><th>State</th><th></th></tr>${ruleRows || '<tr><td colspan="5">no rules</td></tr>'}</table>
+<section class="card"><form method="post" action="/owner/rules">
+<label>Agent id<br><input type="text" name="agent_id" required></label>
+<label>Category<br><input type="text" name="category" required></label>
+<label class="opt"><input type="checkbox" name="enabled" value="1" checked> Enabled</label>
+<p><button type="submit">Save rule</button></p></form></section>
+<h2>Budget caps (per agent, per day)</h2>
+<table><tr><th>Agent</th><th>Task cap</th><th>Usage cap</th><th>Done today</th><th>Units today</th><th>State</th></tr>${capRows || '<tr><td colspan="6">no caps</td></tr>'}</table>
+<section class="card"><form method="post" action="/owner/caps">
+<label>Agent id<br><input type="text" name="agent_id" required></label>
+<label>Daily task cap (blank = none)<br><input type="text" name="daily_task_cap" inputmode="numeric"></label>
+<label>Daily usage cap (blank = none)<br><input type="text" name="daily_usage_cap" inputmode="numeric"></label>
+<p><button type="submit">Save cap</button></p></form></section>`;
+}
+
+function renderPage(
+  pending: ApprovalView[],
+  decided: ApprovalView[],
+  pushEnabled: boolean,
+  pushKey: boolean,
+  rules: ApprovalRuleView[] = [],
+  caps: AgentCapView[] = [],
+): string {
   const pushSection = pushEnabled
     ? `<section class="card"><h3>Notifications</h3>
 <p id="push-status">Get a push on this device when an agent asks something.</p>
@@ -317,6 +356,7 @@ table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding
 <h1>Relay — approvals (${pending.length} pending)</h1>
 <p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a></p>
 ${pushSection}
+${phase5Section(rules, caps)}
 <h2>Waiting on you</h2>
 ${pending.map(pendingCard).join("") || "<p>Nothing pending. 🎉</p>"}
 <h2>Decided</h2>
@@ -366,7 +406,52 @@ export function registerOwner(app: FastifyInstance, cfg: RelayConfig, hub: Hub, 
 
     scope.get("/owner/", async (_req, reply) => {
       const { pending, decided } = await hub.listApprovals();
-      return reply.type("text/html").send(renderPage(pending, decided, push.enabled, Boolean(push.publicKey)));
+      const rules = await hub.listApprovalRules();
+      const caps = await hub.listAgentCaps();
+      return reply
+        .type("text/html")
+        .send(renderPage(pending, decided, push.enabled, Boolean(push.publicKey), rules, caps));
+    });
+
+    // Approval rules (Phase 5, AP-5): owner-only, like everything here.
+    scope.post("/owner/rules", async (req, reply) => {
+      const b = (req.body ?? {}) as { agent_id?: string; category?: string; enabled?: string };
+      if (b.agent_id && b.category) {
+        try {
+          await hub.setApprovalRule({ agentId: b.agent_id, category: b.category, enabled: b.enabled === "1" });
+        } catch {
+          // Invalid rule input: back to the page, nothing stored.
+        }
+      }
+      return reply.status(303).header("Location", "/owner/").send();
+    });
+
+    scope.post("/owner/rules/delete", async (req, reply) => {
+      const b = (req.body ?? {}) as { id?: string };
+      const id = b.id ? Number(b.id) : NaN;
+      if (Number.isFinite(id)) await hub.deleteApprovalRule(id);
+      return reply.status(303).header("Location", "/owner/").send();
+    });
+
+    // Budget caps (Phase 5): blank fields clear that dimension.
+    scope.post("/owner/caps", async (req, reply) => {
+      const b = (req.body ?? {}) as { agent_id?: string; daily_task_cap?: string; daily_usage_cap?: string };
+      if (b.agent_id) {
+        const num = (v?: string) => {
+          const n = v ? Number(v) : NaN;
+          return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+        };
+        try {
+          await hub.setAgentCap({
+            agentId: b.agent_id,
+            dailyTaskCap: num(b.daily_task_cap),
+            dailyUsageCap: num(b.daily_usage_cap),
+          });
+        } catch {
+          // Invalid cap input: back to the page, nothing stored.
+        }
+      }
+      return reply.status(303).header("Location", "/owner/").send();
     });
 
     scope.get("/owner/manifest.webmanifest", async (_req, reply) => {

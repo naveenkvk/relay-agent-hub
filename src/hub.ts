@@ -5,7 +5,7 @@ import type { RelayDb } from "./db/index.js";
 import * as s from "./db/schema.js";
 import { newId, type AgentIdentity } from "./store.js";
 
-export const PROTOCOL_VERSION = "0.5.0";
+export const PROTOCOL_VERSION = "0.6.0";
 
 /** KB paths are namespace/name: lowercase segments, at least one slash. */
 const KB_PATH_RE = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-_.]*)+$/;
@@ -27,6 +27,9 @@ export type TaskView = {
   parent_task_id: string | null;
   goal_id: string | null;
   hop_count: number;
+  /** Replay links (Phase 5): the finished task this clones / its latest clone. */
+  replay_of: string | null;
+  replayed_as: string | null;
   created_at: string;
   completed_at: string | null;
 }
@@ -46,6 +49,10 @@ export type ApprovalView = {
   default_option: string | null;
   action_payload: string | null;
   action_hash: string | null;
+  /** Approval-rule category (Phase 5, AP-5); null when uncategorised. */
+  category: string | null;
+  auto_approved: boolean;
+  approval_rule_id: number | null;
   status: ApprovalStatus;
   /** For questions: the option the owner picked. */
   decision: string | null;
@@ -179,9 +186,63 @@ const WAKE_SEED_DEFAULTS: Record<string, { wakeMode: WakeMode; expectedCadenceMi
   hermes: { wakeMode: "local", expectedCadenceMinutes: null },
 };
 
+// --- Wishlist tranche (Phase 5) ---
+
+export type ApprovalRuleView = {
+  id: number;
+  agent_id: string;
+  category: string;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export type AgentCapView = {
+  agent_id: string;
+  daily_task_cap: number | null;
+  daily_usage_cap: number | null;
+  tasks_completed_today: number;
+  usage_units_today: number;
+  capped: boolean;
+  resets_at: string;
+}
+
+export type AuditEventView = {
+  id: number;
+  actor_agent_id: string;
+  action: string;
+  target: string;
+  detail: Record<string, unknown> | null;
+  at: string;
+}
+
+export type KbHygieneReport = {
+  generated_at: string;
+  stale_threshold_days: number;
+  stale: { path: string; title: string; version: number; updated_at: string; age_days: number }[];
+  conflicting: {
+    path: string;
+    proposal_id: string;
+    proposer_agent_id: string;
+    kind: string;
+    base_version: number | null;
+    current_version: number | null;
+    reason: string;
+  }[];
+}
+
+/** Per-agent track record for routing (Phase 5, wishlist #1). */
+export type AgentStatsView = RosterEntry & {
+  completed_count: number;
+  success_count: number;
+  /** Relay has no failed task state, so this is 0 until one exists — see PHASE5.md. */
+  failure_count: number;
+  avg_completion_minutes: number | null;
+}
+
 export type CheckInResult = {
   protocol_version: string;
-  paused: false;
+  paused: boolean;
   tasks: { id: string; title: string; instructions: string }[];
   answers: AnswerView[];
   kb_changes: KbChangeView[];
@@ -191,6 +252,8 @@ export type CheckInResult = {
   boss: { holder_agent_id: string | null; expires_at: string | null; you_are_boss: boolean };
   /** The agent roster — present only when the caller is the current boss. */
   agents?: RosterEntry[];
+  /** Budget-cap state (Phase 5): present when the owner set a cap for this agent. */
+  budget?: AgentCapView;
 }
 
 export class HubError extends Error {
@@ -213,7 +276,10 @@ export class HubError extends Error {
       | "kb_proposal_not_pending"
       | "kb_version_conflict"
       | "kb_owner_approval_required"
-      | "not_curator",
+      | "not_curator"
+      | "task_not_done"
+      | "agent_capped"
+      | "approval_rule_invalid",
     message: string,
   ) {
     super(message);
@@ -240,6 +306,9 @@ function approvalToView(row: ApprovalRow): ApprovalView {
     default_option: row.defaultOption,
     action_payload: row.actionPayload,
     action_hash: row.actionHash,
+    category: row.category,
+    auto_approved: row.autoApproved,
+    approval_rule_id: row.approvalRuleId,
     status: row.status as ApprovalStatus,
     decision: row.decision,
     note: row.note,
@@ -313,6 +382,8 @@ function toView(row: TaskRow): TaskView {
     parent_task_id: row.parentTaskId,
     goal_id: row.goalId,
     hop_count: row.hopCount,
+    replay_of: row.replayOf,
+    replayed_as: row.replayedAs,
     created_at: row.createdAt.toISOString(),
     completed_at: row.completedAt?.toISOString() ?? null,
   };
@@ -331,7 +402,10 @@ export class Hub {
     private db: RelayDb,
     private cfg: RelayConfig,
     private log: (msg: string) => void = (msg) => console.error(msg),
-    private hooks: { onApprovalRequested?: (approval: ApprovalView) => void } = {},
+    private hooks: {
+      onApprovalRequested?: (approval: ApprovalView) => void;
+      onBudgetCapReached?: (cap: AgentCapView) => void;
+    } = {},
   ) {}
 
   private get approvalExpiryMs(): number {
@@ -529,17 +603,25 @@ export class Hub {
       .from(s.tasks)
       .where(and(eq(s.tasks.status, "claimed"), eq(s.tasks.leaseOwnerAgentId, agent.agentId)))
       .orderBy(asc(s.tasks.createdAt));
-    const visible = [
+    let visible = [
       ...mine,
       ...open.filter((t) => t.assigneeAgentId === null || t.assigneeAgentId === agent.agentId),
     ];
+    // Budget caps (Phase 5): a capped agent is paused — no new work is
+    // surfaced, and the capped state rides on the reply.
+    const budget = await this.budgetState(agent.agentId);
+    if (budget?.capped) {
+      await this.notifyCapIfNeeded(budget);
+      visible = [];
+    }
     const answers = await this.collectAnswers(agent);
     const kb = await this.kbChangesSince(args.kb_cursor);
     const bossRow = await this.getBossRow();
     const bossIsLive = this.bossLive(bossRow);
     const result: CheckInResult = {
       protocol_version: PROTOCOL_VERSION,
-      paused: false,
+      paused: budget?.capped ?? false,
+      ...(budget ? { budget } : {}),
       tasks: visible.map((t) => ({ id: t.id, title: t.title, instructions: t.instructions })),
       answers,
       kb_changes: kb.changes,
@@ -605,6 +687,10 @@ export class Hub {
     if (goalId) {
       await this.enforcePlanGate(agent, goalId, args.planApprovalId);
     }
+    // Budget caps (Phase 5): no new assignments to a capped agent.
+    if (args.assigneeAgentId) {
+      await this.assertNotCapped(args.assigneeAgentId);
+    }
     const now = new Date();
     const row: TaskRow = {
       id: newId("tsk"),
@@ -620,6 +706,8 @@ export class Hub {
       parentTaskId: args.parentTaskId ?? null,
       goalId,
       hopCount,
+      replayOf: null,
+      replayedAs: null,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -683,6 +771,10 @@ export class Hub {
     const task = await this.getTask(taskId);
     if (!task) throw new HubError("task_not_found", `no such task: ${taskId}`);
     if (task.status === "done") throw new HubError("task_done", `task ${taskId} is already done`);
+    // Re-claiming a task you already hold is a lease renewal, not new work.
+    if (!(task.status === "claimed" && task.leaseOwnerAgentId === agent.agentId)) {
+      await this.assertNotCapped(agent.agentId);
+    }
     const leaseExpiresAt = new Date(Date.now() + this.cfg.leaseMs);
     if (task.status === "claimed") {
       if (task.leaseOwnerAgentId !== agent.agentId) {
@@ -748,6 +840,362 @@ export class Hub {
     return { ok: true, recorded_at: now.toISOString() };
   }
 
+  // --- Wishlist tranche (Phase 5) ---
+  //
+  // Approval rules (AP-5), task replay (wishlist #5), KB hygiene
+  // (wishlist #10), budget caps (wishlist #8) and track-record stats
+  // (wishlist #1). Owner control for rules and caps lives on the owner
+  // page (src/owner.ts); the Hub methods below are the single
+  // implementation every surface calls.
+
+  private get kbStaleDays(): number {
+    return this.cfg.kbStaleDays ?? 90;
+  }
+
+  private async audit(
+    actorAgentId: string,
+    action: string,
+    target: string,
+    detail?: Record<string, unknown>,
+  ): Promise<void> {
+    await this.db.insert(s.auditEvents).values({
+      actorAgentId,
+      action,
+      target,
+      detail: detail ?? null,
+      at: new Date(),
+    });
+  }
+
+  /** Recent audit events for the owner's timeline (newest first). */
+  async listAuditEvents(limit = 50): Promise<AuditEventView[]> {
+    const rows = await this.db
+      .select()
+      .from(s.auditEvents)
+      .orderBy(desc(s.auditEvents.id))
+      .limit(Math.min(Math.max(limit, 1), 200));
+    return rows.map((r) => ({
+      id: r.id,
+      actor_agent_id: r.actorAgentId,
+      action: r.action,
+      target: r.target,
+      detail: (r.detail as Record<string, unknown> | null) ?? null,
+      at: r.at.toISOString(),
+    }));
+  }
+
+  // Approval rules (AP-5): exact (agent, category) match, owner-set only.
+
+  async listApprovalRules(): Promise<ApprovalRuleView[]> {
+    const rows = await this.db.select().from(s.approvalRules).orderBy(asc(s.approvalRules.id));
+    return rows.map((r) => ({
+      id: r.id,
+      agent_id: r.agentId,
+      category: r.category,
+      enabled: r.enabled,
+      created_at: r.createdAt.toISOString(),
+      updated_at: r.updatedAt.toISOString(),
+    }));
+  }
+
+  /** Create or update the rule for one (agent, category) pair. Owner-only surface. */
+  async setApprovalRule(args: { agentId: string; category: string; enabled: boolean }): Promise<ApprovalRuleView> {
+    const agentId = args.agentId.trim();
+    const category = args.category.trim();
+    if (!agentId || !category) {
+      throw new HubError("approval_rule_invalid", "agent_id and category are both required for an approval rule");
+    }
+    const now = new Date();
+    // Upsert by hand on the (agent_id, category) unique index the Phase 5
+    // migration adds: update the existing rule, otherwise insert.
+    const existing = await this.db
+      .select()
+      .from(s.approvalRules)
+      .where(and(eq(s.approvalRules.agentId, agentId), eq(s.approvalRules.category, category)));
+    const [row] =
+      existing.length > 0
+        ? await this.db
+            .update(s.approvalRules)
+            .set({ enabled: args.enabled, updatedAt: now })
+            .where(eq(s.approvalRules.id, existing[0].id))
+            .returning()
+        : await this.db
+            .insert(s.approvalRules)
+            .values({ agentId, category, enabled: args.enabled, createdAt: now, updatedAt: now })
+            .returning();
+    const view: ApprovalRuleView = {
+      id: row.id,
+      agent_id: row.agentId,
+      category: row.category,
+      enabled: row.enabled,
+      created_at: row.createdAt.toISOString(),
+      updated_at: row.updatedAt.toISOString(),
+    };
+    await this.audit("owner", "approval_rule.set", `${agentId}/${category}`, { enabled: args.enabled });
+    return view;
+  }
+
+  async deleteApprovalRule(id: number): Promise<boolean> {
+    const deleted = await this.db.delete(s.approvalRules).where(eq(s.approvalRules.id, id)).returning();
+    if (deleted.length > 0) {
+      await this.audit("owner", "approval_rule.deleted", String(id), {});
+    }
+    return deleted.length > 0;
+  }
+
+  private async matchingApprovalRule(agentId: string, category: string | null | undefined) {
+    if (!category) return undefined;
+    const [row] = await this.db
+      .select()
+      .from(s.approvalRules)
+      .where(
+        and(eq(s.approvalRules.agentId, agentId), eq(s.approvalRules.category, category), eq(s.approvalRules.enabled, true)),
+      );
+    return row;
+  }
+
+  // Budget caps (wishlist #8).
+
+  private utcDayStart(now = new Date()): Date {
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  }
+
+  /** The agent's cap state, or null when the owner set no cap for it. */
+  async budgetState(agentId: string, now = new Date()): Promise<AgentCapView | null> {
+    const [cap] = await this.db.select().from(s.agentCaps).where(eq(s.agentCaps.agentId, agentId));
+    if (!cap) return null;
+    const start = this.utcDayStart(now);
+    const doneRows = await this.db
+      .select()
+      .from(s.tasks)
+      .where(and(eq(s.tasks.resultByAgentId, agentId), eq(s.tasks.status, "done"), gt(s.tasks.completedAt, start)));
+    const checkinRows = await this.db
+      .select()
+      .from(s.checkIns)
+      .where(and(eq(s.checkIns.agentId, agentId), gt(s.checkIns.at, start)));
+    let usageUnits = 0;
+    for (const r of checkinRows) {
+      const u = r.usage as { units?: unknown; usage_units?: unknown } | null;
+      const v = typeof u?.units === "number" ? u.units : typeof u?.usage_units === "number" ? u.usage_units : 0;
+      usageUnits += v;
+    }
+    const resetsAt = new Date(start.getTime() + 86_400_000);
+    return {
+      agent_id: agentId,
+      daily_task_cap: cap.dailyTaskCap,
+      daily_usage_cap: cap.dailyUsageCap,
+      tasks_completed_today: doneRows.length,
+      usage_units_today: usageUnits,
+      capped:
+        (cap.dailyTaskCap != null && doneRows.length >= cap.dailyTaskCap) ||
+        (cap.dailyUsageCap != null && usageUnits >= cap.dailyUsageCap),
+      resets_at: resetsAt.toISOString(),
+    };
+  }
+
+  /** Owner-set or clear a cap. Passing both caps as null clears the cap row's limits. */
+  async setAgentCap(args: {
+    agentId: string;
+    dailyTaskCap?: number | null;
+    dailyUsageCap?: number | null;
+  }): Promise<AgentCapView | null> {
+    const agentId = args.agentId.trim();
+    if (!agentId) throw new HubError("approval_rule_invalid", "agent_id is required for a budget cap");
+    const taskCap = args.dailyTaskCap != null && args.dailyTaskCap > 0 ? Math.floor(args.dailyTaskCap) : null;
+    const usageCap = args.dailyUsageCap != null && args.dailyUsageCap > 0 ? Math.floor(args.dailyUsageCap) : null;
+    const existing = await this.db.select().from(s.agentCaps).where(eq(s.agentCaps.agentId, agentId));
+    if (existing.length > 0) {
+      await this.db
+        .update(s.agentCaps)
+        .set({ dailyTaskCap: taskCap, dailyUsageCap: usageCap, capNotifiedOn: null, updatedAt: new Date() })
+        .where(eq(s.agentCaps.agentId, agentId));
+    } else {
+      await this.db
+        .insert(s.agentCaps)
+        .values({ agentId, dailyTaskCap: taskCap, dailyUsageCap: usageCap, updatedAt: new Date() });
+    }
+    await this.audit("owner", "agent_cap.set", agentId, { daily_task_cap: taskCap, daily_usage_cap: usageCap });
+    return this.budgetState(agentId);
+  }
+
+  async listAgentCaps(): Promise<AgentCapView[]> {
+    const rows = await this.db.select().from(s.agentCaps).orderBy(asc(s.agentCaps.agentId));
+    const out: AgentCapView[] = [];
+    for (const r of rows) {
+      const state = await this.budgetState(r.agentId);
+      if (state) out.push(state);
+    }
+    return out;
+  }
+
+  /** Fire the once-per-day owner notification + audit + webhook for a capped agent. */
+  private async notifyCapIfNeeded(state: AgentCapView): Promise<void> {
+    if (!state.capped) return;
+    const today = this.utcDayStart().toISOString().slice(0, 10);
+    const [cap] = await this.db.select().from(s.agentCaps).where(eq(s.agentCaps.agentId, state.agent_id));
+    if (!cap || cap.capNotifiedOn === today) return;
+    await this.db
+      .update(s.agentCaps)
+      .set({ capNotifiedOn: today })
+      .where(eq(s.agentCaps.agentId, state.agent_id));
+    await this.audit(state.agent_id, "budget.cap_reached", state.agent_id, {
+      daily_task_cap: state.daily_task_cap,
+      daily_usage_cap: state.daily_usage_cap,
+      tasks_completed_today: state.tasks_completed_today,
+      usage_units_today: state.usage_units_today,
+      resets_at: state.resets_at,
+    });
+    this.postWebhook({ event: "budget.cap_reached", budget: state, at: new Date().toISOString() });
+    this.hooks.onBudgetCapReached?.(state);
+  }
+
+  private async assertNotCapped(agentId: string): Promise<void> {
+    const state = await this.budgetState(agentId);
+    if (state?.capped) {
+      await this.notifyCapIfNeeded(state);
+      throw new HubError(
+        "agent_capped",
+        `agent ${agentId} has hit its daily budget cap (tasks completed today: ${state.tasks_completed_today}` +
+          `${state.daily_task_cap != null ? `/${state.daily_task_cap}` : ""}, usage units today: ${state.usage_units_today}` +
+          `${state.daily_usage_cap != null ? `/${state.daily_usage_cap}` : ""}); new work is paused until ${state.resets_at}`,
+      );
+    }
+  }
+
+  // Replay (wishlist #5): clone a finished task with its original context.
+
+  /**
+   * Clone a done task as a new open task. Title and instructions (the
+   * original context) carry over verbatim; parent/goal linkage resets —
+   * parent_task_id is cleared, hop_count restarts at 0, and goal_id is
+   * cleared too (a replay is a fresh run, not a fan-out, so the plan gate
+   * does not apply). The clone records replay_of; the original records
+   * replayed_as (the latest clone); both land in the audit log.
+   */
+  async replayTask(
+    agent: AgentIdentity,
+    taskId: string,
+    args: { assigneeAgentId?: string } = {},
+  ): Promise<TaskView> {
+    const original = await this.getTask(taskId);
+    if (!original) throw new HubError("task_not_found", `no such task: ${taskId}`);
+    if (original.status !== "done") {
+      throw new HubError("task_not_done", `task ${taskId} is ${original.status}; only a finished (done) task can be replayed`);
+    }
+    const assignee = args.assigneeAgentId ?? original.assigneeAgentId ?? original.resultByAgentId;
+    if (assignee) await this.assertNotCapped(assignee);
+    const now = new Date();
+    const row: TaskRow = {
+      id: newId("tsk"),
+      title: original.title,
+      instructions: original.instructions,
+      status: "open",
+      createdByAgentId: agent.agentId,
+      assigneeAgentId: assignee,
+      leaseOwnerAgentId: null,
+      leaseExpiresAt: null,
+      resultSummary: null,
+      resultByAgentId: null,
+      parentTaskId: null,
+      goalId: null,
+      hopCount: 0,
+      replayOf: original.id,
+      replayedAs: null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    };
+    await this.db.insert(s.tasks).values(row);
+    await this.db
+      .update(s.tasks)
+      .set({ replayedAs: row.id, updatedAt: now })
+      .where(eq(s.tasks.id, original.id));
+    await this.audit(agent.agentId, "task.replayed", original.id, {
+      replay_task_id: row.id,
+      replay_of: original.id,
+      assignee_agent_id: assignee,
+    });
+    const view = toView(row);
+    this.fireWebhook("task.created", view);
+    return view;
+  }
+
+  // KB hygiene (wishlist #10): report only — never edits or deletes.
+
+  async kbHygiene(args: { staleDays?: number } = {}): Promise<KbHygieneReport> {
+    const threshold = args.staleDays != null && args.staleDays > 0 ? Math.floor(args.staleDays) : this.kbStaleDays;
+    const now = new Date();
+    const cutoff = now.getTime() - threshold * 86_400_000;
+    const docs = await this.db.select().from(s.kbDocuments).orderBy(asc(s.kbDocuments.path));
+    const stale = docs
+      .filter((d) => d.updatedAt.getTime() < cutoff)
+      .map((d) => ({
+        path: d.path,
+        title: d.title,
+        version: d.version,
+        updated_at: d.updatedAt.toISOString(),
+        age_days: Math.floor((now.getTime() - d.updatedAt.getTime()) / 86_400_000),
+      }));
+    const pending = await this.db
+      .select()
+      .from(s.kbProposals)
+      .where(eq(s.kbProposals.status, "pending"))
+      .orderBy(asc(s.kbProposals.createdAt));
+    const byPath = new Map(docs.map((d) => [d.path, d]));
+    const pendingByPath = new Map<string, number>();
+    for (const p of pending) pendingByPath.set(p.path, (pendingByPath.get(p.path) ?? 0) + 1);
+    const conflicting: KbHygieneReport["conflicting"] = [];
+    for (const p of pending) {
+      const doc = byPath.get(p.path);
+      if (p.kind === "create" && doc) {
+        conflicting.push({
+          path: p.path, proposal_id: p.id, proposer_agent_id: p.agentId, kind: p.kind,
+          base_version: p.baseVersion, current_version: doc.version,
+          reason: "create proposal for a document that already exists",
+        });
+      } else if (p.kind === "update" && doc && p.baseVersion != null && p.baseVersion !== doc.version) {
+        conflicting.push({
+          path: p.path, proposal_id: p.id, proposer_agent_id: p.agentId, kind: p.kind,
+          base_version: p.baseVersion, current_version: doc.version,
+          reason: `update based on version ${p.baseVersion}, but the document is at version ${doc.version}`,
+        });
+      } else if ((pendingByPath.get(p.path) ?? 0) > 1) {
+        conflicting.push({
+          path: p.path, proposal_id: p.id, proposer_agent_id: p.agentId, kind: p.kind,
+          base_version: p.baseVersion, current_version: doc?.version ?? null,
+          reason: "multiple pending proposals for the same path",
+        });
+      }
+    }
+    return { generated_at: now.toISOString(), stale_threshold_days: threshold, stale, conflicting };
+  }
+
+  // Track-record stats (wishlist #1): computed from task history only.
+
+  async listAgentsWithStats(now = new Date()): Promise<AgentStatsView[]> {
+    const roster = await this.agentRoster(now);
+    const done = await this.db.select().from(s.tasks).where(eq(s.tasks.status, "done"));
+    const out: AgentStatsView[] = roster.map((r) => {
+      const mine = done.filter((t) => t.resultByAgentId === r.agent_id && t.completedAt != null);
+      const durations = mine.map((t) => (t.completedAt!.getTime() - t.createdAt.getTime()) / 60_000);
+      return {
+        ...r,
+        completed_count: mine.length,
+        success_count: mine.length,
+        failure_count: 0,
+        avg_completion_minutes:
+          durations.length > 0 ? Math.round((durations.reduce((a, b) => a + b, 0) / durations.length) * 100) / 100 : null,
+      };
+    });
+    // Boss ranking order: most completions first, then fastest average.
+    out.sort(
+      (a, b) =>
+        b.completed_count - a.completed_count ||
+        (a.avg_completion_minutes ?? Number.POSITIVE_INFINITY) - (b.avg_completion_minutes ?? Number.POSITIVE_INFINITY),
+    );
+    return out;
+  }
+
   // --- Approvals and questions (Phase 2: AP-1..AP-4, AP-6) ---
 
   /** Lazy expiry, same pattern as task leases: pending items past their
@@ -769,10 +1217,18 @@ export class Hub {
       defaultOption?: string;
       taskId?: string;
       actionPayload?: string;
+      category?: string;
     },
   ): Promise<ApprovalView> {
     await this.expireApprovals();
     const now = new Date();
+    // AP-5 (Phase 5): an enabled owner rule matching this agent + category
+    // exactly auto-approves an *approval* (never a question). AP-6 is not
+    // weakened: the payload hash below is still computed and stored, and
+    // the approved payload is still delivered verbatim at check-in.
+    const category = args.category?.trim() || null;
+    const rule =
+      args.kind === "approval" ? await this.matchingApprovalRule(agent.agentId, category) : undefined;
     // AP-6: the approval binds to the hash of the exact payload. The payload
     // is stored verbatim and handed back on approval; there is no update
     // path, so a changed payload is necessarily a new approval.
@@ -792,18 +1248,32 @@ export class Hub {
       defaultOption: args.defaultOption ?? null,
       actionPayload: args.actionPayload ?? null,
       actionHash,
-      status: "pending",
+      category,
+      autoApproved: Boolean(rule),
+      approvalRuleId: rule?.id ?? null,
+      status: rule ? "approved" : "pending",
       decision: null,
-      note: null,
+      note: rule ? `auto-approved by approval rule #${rule.id} (${agent.agentId}/${category})` : null,
       createdAt: now,
-      decidedAt: null,
+      decidedAt: rule ? now : null,
       expiresAt: new Date(now.getTime() + this.approvalExpiryMs),
       deliveredAt: null,
     };
     await this.db.insert(s.approvals).values(row);
     const view = approvalToView(row);
-    this.fireApprovalWebhook("approval.requested", view);
-    this.hooks.onApprovalRequested?.(view);
+    if (rule) {
+      // Every auto-approval is audit-logged as such (AP-5) and answered
+      // via webhook; the owner's phone does NOT buzz for it.
+      await this.audit(agent.agentId, "approval.auto_approved", row.id, {
+        rule_id: rule.id,
+        category,
+        action_hash: actionHash,
+      });
+      this.fireApprovalWebhook("approval.answered", view);
+    } else {
+      this.fireApprovalWebhook("approval.requested", view);
+      this.hooks.onApprovalRequested?.(view);
+    }
     return view;
   }
 
