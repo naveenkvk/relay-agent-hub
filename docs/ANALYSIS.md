@@ -52,6 +52,8 @@ No standard or OpenAI mechanism matching the PRD's description ("agent subscribe
 
 OpenAI's help material (as reported Nov 2026) gates custom MCP servers by plan: full support including write actions on Business and Enterprise/Edu workspaces; **Pro can connect custom servers with read/fetch permissions only**; Plus and Free are not listed for custom servers at all. Relay's loop needs writes (`claim_task`, `post_result`, `ask_owner`). If Dots runs on a personal Pro plan, it can read its tasks but cannot claim or complete them through the connector, and the Dots row of the matrix fails as designed. This is now a Phase 0 check and a tracked risk. Which plan Dots is on is an open question for the owner (added to the PRD).
 
+**Update, Dec 8, 2026 (later that night):** the Phase 0 check settled it — on the owner's ChatGPT Plus account, Dots wrote to Relay successfully. The gate described here is OpenAI's documented position, not the behavior of the owner's account; see the correction after the addendum at the end of this document.
+
 ### C6 — OAuth design vs the MCP specification
 
 Verified against the MCP authorization specification: when an HTTP-based MCP server implements authorization, it MUST implement OAuth 2.1 with appropriate security measures; PKCE is mandatory for clients; protected-resource metadata (RFC 9728) is required of servers; authorization-server metadata (RFC 8414) is required of clients and recommended for servers. Two refinements:
@@ -140,3 +142,13 @@ Addendum sources:
 - OpenAI's pages disagree on Plus MCP rights; help center is the stricter source — https://fastero.com/blog/chatgpt-mcp
 - Tailscale pricing (Personal $0, checked Dec 8, 2026) — https://www.ssdnodes.com/learn/tailscale-pricing-explained
 - Tailscale free plan details, Funnel on all plans — https://everpod.ai/guides/tailscale-pricing
+
+### Correction — Dec 8, 2026, later that night: Dots writes work on Plus
+
+The owner's Phase 0 test on his own ChatGPT Plus account settled the open item the other way: Dots connected to the live Relay server and **successfully posted a result with a write tool**. The planning assumption in the addendum above (Plus is read/fetch-only, backup-boss role blocked) is therefore **superseded** and should not be planned against.
+
+Consequences, applied in the same commit as Phase 1:
+
+- Dots receives Relay's full tool set in Phase 1. Write tools stay annotated as writes (`readOnlyHint: false`) for every agent, Dots included; read tools keep `readOnlyHint: true` as accurate metadata, not as a gate.
+- The backup-boss role is no longer blocked by the plan gate.
+- The help-center wording remains OpenAI's documented position, and the third-party disagreement noted above is real; the operative fact for this deployment is the behavior of the owner's own account. Residual risk (OpenAI changing Plus behavior later) is recorded in the PRD risk table, with the read-only role as the fallback.

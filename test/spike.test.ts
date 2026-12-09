@@ -1,26 +1,43 @@
 import { createHash, randomBytes } from "node:crypto";
+import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { FastifyInstance } from "fastify";
+import type { Pool } from "pg";
 import { buildApp } from "../src/server.js";
 import type { RelayConfig } from "../src/config.js";
 
 /**
- * End-to-end spike proof, run against the real server over HTTP:
- * discovery → DCR → consent → PKCE token exchange → MCP check_in →
- * post_result → check_in again (task gone) → refresh rotation.
- * This is the Phase 0 gate, automated: any MCP client that can do this
- * flow can join Relay.
+ * Phase 1 end-to-end proof, run against the real server over HTTP:
+ * discovery → DCR → consent → PKCE exchange → MCP task lifecycle
+ * (create → check_in → claim → post_result) with lease rules → the Hermes
+ * REST path → refresh rotation, plus the OAuth negative cases.
+ *
+ * Database: TEST_DATABASE_URL (or DATABASE_URL) pointing at a real
+ * Postgres — install one locally or use `docker compose up -d postgres`.
+ * The production code path is DATABASE_URL in, Postgres out.
  */
 
 const PORT = 34567;
+const HOOK_PORT = 34568;
 const BASE = `http://127.0.0.1:${PORT}`;
 const REDIRECT = "http://127.0.0.1:9999/callback";
-const cfg: RelayConfig = { publicUrl: BASE, port: PORT, ownerPassword: "test-owner-password" };
+const HERMES_TOKEN = "test-hermes-token";
+const cfg: RelayConfig = {
+  publicUrl: BASE,
+  port: PORT,
+  ownerPassword: "test-owner-password",
+  hermesToken: HERMES_TOKEN,
+  webhookUrl: `http://127.0.0.1:${HOOK_PORT}/hook`,
+  leaseMs: 30 * 60_000,
+};
 
 let app: FastifyInstance;
+let pool: Pool;
 let clientId: string;
+let hookServer: Server;
+const webhookEvents: { event: string; task: { id: string } }[] = [];
 
 function pkce() {
   const verifier = randomBytes(32).toString("base64url");
@@ -64,7 +81,7 @@ async function getAuthCode(challenge: string, agentLabel: string): Promise<strin
 }
 
 async function exchangeCode(code: string, verifier: string) {
-  const res = await fetch(`${BASE}/token`, {
+  return fetch(`${BASE}/token`, {
     method: "POST",
     body: new URLSearchParams({
       grant_type: "authorization_code",
@@ -74,7 +91,6 @@ async function exchangeCode(code: string, verifier: string) {
       redirect_uri: REDIRECT,
     }),
   });
-  return res;
 }
 
 async function getTokens(agentLabel: string) {
@@ -85,13 +101,65 @@ async function getTokens(agentLabel: string) {
   return (await res.json()) as { access_token: string; refresh_token: string };
 }
 
+async function mcpClient(accessToken: string): Promise<Client> {
+  const transport = new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
+  });
+  const client = new Client({ name: "phase1-test", version: "0.2.0" });
+  await client.connect(transport);
+  return client;
+}
+
+interface CallOut {
+  isError?: boolean;
+  structured?: Record<string, unknown>;
+  text: string;
+}
+
+async function call(client: Client, name: string, args: Record<string, unknown>): Promise<CallOut> {
+  const res = await client.callTool({ name, arguments: args });
+  const first = (res.content as { type: string; text?: string }[])[0];
+  return { isError: res.isError, structured: res.structuredContent as Record<string, unknown>, text: first?.text ?? "" };
+}
+
+async function checkInTasks(client: Client): Promise<{ id: string; title: string }[]> {
+  const out = await call(client, "check_in", { status: "idle" });
+  expect(out.isError).toBeFalsy();
+  return (out.structured as { tasks: { id: string; title: string }[] }).tasks;
+}
+
 beforeAll(async () => {
-  ({ app } = await buildApp(cfg));
+  hookServer = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      try {
+        webhookEvents.push(JSON.parse(body));
+      } catch {
+        // ignore malformed
+      }
+      res.writeHead(200).end("{}");
+    });
+  });
+  await new Promise<void>((resolve) => hookServer.listen(HOOK_PORT, "127.0.0.1", resolve));
+
+  const testUrl = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+  if (!testUrl) {
+    throw new Error(
+      "Set TEST_DATABASE_URL to a Postgres connection string (e.g. `docker compose up -d postgres`, then TEST_DATABASE_URL=postgres://relay:relay@localhost:5432/relay npm test).",
+    );
+  }
+  const { Pool: PgPool } = await import("pg");
+  pool = new PgPool({ connectionString: testUrl });
+  // Clean slate so reruns against a persistent test database are deterministic.
+  await pool.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+  ({ app } = await buildApp(cfg, { pool }));
   await app.listen({ port: PORT, host: "127.0.0.1" });
-}, 30_000);
+}, 60_000);
 
 afterAll(async () => {
   await app.close();
+  hookServer.close();
 });
 
 describe("discovery + registration", () => {
@@ -117,7 +185,7 @@ describe("discovery + registration", () => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        client_name: "spike-test-agent",
+        client_name: "phase1-test-agent",
         redirect_uris: [REDIRECT],
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
@@ -155,7 +223,7 @@ describe("authorization code + PKCE", () => {
   });
 });
 
-describe("MCP loop", () => {
+describe("MCP task lifecycle", () => {
   it("401s without a token and advertises resource metadata", async () => {
     const res = await fetch(`${BASE}/mcp`, {
       method: "POST",
@@ -166,35 +234,151 @@ describe("MCP loop", () => {
     expect(res.headers.get("www-authenticate")).toContain("oauth-protected-resource");
   });
 
-  it("check_in delivers the spike task, post_result closes it", async () => {
-    const tokens = await getTokens("claude-test");
-    const transport = new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), {
-      requestInit: { headers: { Authorization: `Bearer ${tokens.access_token}` } },
-    });
-    const client = new Client({ name: "spike-test", version: "0.1.0" });
-    await client.connect(transport);
+  it("exposes the Phase 1 tools with the right annotations", async () => {
+    const tokens = await getTokens("agent-a");
+    const client = await mcpClient(tokens.access_token);
     try {
       const tools = await client.listTools();
-      const names = tools.tools.map((t) => t.name);
-      expect(names).toContain("check_in");
-      expect(names).toContain("post_result");
-
-      const first = await client.callTool({ name: "check_in", arguments: { status: "idle" } });
-      const firstOut = first.structuredContent as { tasks: { id: string }[]; protocol_version: string };
-      expect(firstOut.protocol_version).toBe("0.1.0");
-      expect(firstOut.tasks.map((t) => t.id)).toEqual(["tsk_spike_1"]);
-
-      const posted = await client.callTool({
-        name: "post_result",
-        arguments: { task_id: "tsk_spike_1", summary: "claude-test: I can call MCP tools on a schedule." },
-      });
-      expect((posted.structuredContent as { ok: boolean }).ok).toBe(true);
-
-      const second = await client.callTool({ name: "check_in", arguments: { status: "idle" } });
-      const secondOut = second.structuredContent as { tasks: unknown[] };
-      expect(secondOut.tasks).toEqual([]);
+      const byName = new Map(tools.tools.map((t) => [t.name, t]));
+      for (const name of ["check_in", "create_task", "claim_task", "post_result"]) {
+        expect(byName.has(name), name).toBe(true);
+      }
+      expect(byName.get("check_in")!.annotations?.readOnlyHint).toBe(true);
+      expect(byName.get("create_task")!.annotations?.readOnlyHint).toBe(false);
+      expect(byName.get("claim_task")!.annotations?.readOnlyHint).toBe(false);
+      expect(byName.get("post_result")!.annotations?.readOnlyHint).toBe(false);
     } finally {
       await client.close();
+    }
+  });
+
+  it("create → check_in → claim → post_result, with lease-holder rules", async () => {
+    const a = await mcpClient((await getTokens("agent-a")).access_token);
+    const b = await mcpClient((await getTokens("agent-b")).access_token);
+    try {
+      const created = await call(a, "create_task", {
+        title: "Lifecycle task",
+        instructions: "Do the thing, then post the result.",
+      });
+      expect(created.isError).toBeFalsy();
+      const taskId = created.structured!.id as string;
+      expect(taskId).toMatch(/^tsk_/);
+      expect(created.structured!.status).toBe("open");
+
+      // check_in at protocol 0.2.0 shows the open task to both agents.
+      const probe = await call(a, "check_in", { status: "idle" });
+      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.2.0");
+      expect((await checkInTasks(a)).map((t) => t.id)).toContain(taskId);
+      expect((await checkInTasks(b)).map((t) => t.id)).toContain(taskId);
+
+      // Nobody can post a result for an unclaimed task.
+      const early = await call(b, "post_result", { task_id: taskId, summary: "too soon" });
+      expect(early.isError).toBe(true);
+      expect(early.text).toContain("task_not_claimed");
+
+      // B claims it; A can neither claim nor complete it now.
+      const claimed = await call(b, "claim_task", { task_id: taskId });
+      expect(claimed.isError).toBeFalsy();
+      expect(claimed.structured!.status).toBe("claimed");
+      expect(claimed.structured!.lease_owner_agent_id).toBe("agent-b");
+      expect(claimed.structured!.lease_expires_at).toBeTruthy();
+
+      const aClaim = await call(a, "claim_task", { task_id: taskId });
+      expect(aClaim.isError).toBe(true);
+      expect(aClaim.text).toContain("task_claimed_by_other");
+
+      const aPost = await call(a, "post_result", { task_id: taskId, summary: "not mine" });
+      expect(aPost.isError).toBe(true);
+      expect(aPost.text).toContain("task_not_held");
+
+      // While claimed, the task disappears from A's check_in but stays in B's.
+      expect((await checkInTasks(a)).map((t) => t.id)).not.toContain(taskId);
+      expect((await checkInTasks(b)).map((t) => t.id)).toContain(taskId);
+
+      // The holder completes it; afterwards it is gone for everyone.
+      const posted = await call(b, "post_result", { task_id: taskId, summary: "agent-b did the thing." });
+      expect(posted.isError).toBeFalsy();
+      expect((posted.structured as { ok: boolean }).ok).toBe(true);
+      expect((await checkInTasks(a)).map((t) => t.id)).not.toContain(taskId);
+      expect((await checkInTasks(b)).map((t) => t.id)).not.toContain(taskId);
+
+      const again = await call(b, "post_result", { task_id: taskId, summary: "twice" });
+      expect(again.isError).toBe(true);
+      expect(again.text).toContain("task_done");
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it("an assigned task is visible only to its assignee until claimed", async () => {
+    const a = await mcpClient((await getTokens("agent-a")).access_token);
+    const b = await mcpClient((await getTokens("agent-b")).access_token);
+    try {
+      const created = await call(a, "create_task", {
+        title: "For B only",
+        instructions: "Reserved for agent-b.",
+        assignee_agent_id: "agent-b",
+      });
+      const taskId = created.structured!.id as string;
+      expect((await checkInTasks(a)).map((t) => t.id)).not.toContain(taskId);
+      expect((await checkInTasks(b)).map((t) => t.id)).toContain(taskId);
+      const aClaim = await call(a, "claim_task", { task_id: taskId });
+      expect(aClaim.isError).toBe(true);
+      expect(aClaim.text).toContain("task_assigned_to_other");
+      const bClaim = await call(b, "claim_task", { task_id: taskId });
+      expect(bClaim.isError).toBeFalsy();
+      const bPost = await call(b, "post_result", { task_id: taskId, summary: "done by b" });
+      expect(bPost.isError).toBeFalsy();
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it("an expired lease returns the task to open for another agent", async () => {
+    const a = await mcpClient((await getTokens("agent-a")).access_token);
+    const b = await mcpClient((await getTokens("agent-b")).access_token);
+    try {
+      const created = await call(a, "create_task", { title: "Lease task", instructions: "Claim me twice." });
+      const taskId = created.structured!.id as string;
+      const claimed = await call(a, "claim_task", { task_id: taskId });
+      expect(claimed.isError).toBeFalsy();
+      expect((await checkInTasks(b)).map((t) => t.id)).not.toContain(taskId);
+
+      // Force the lease into the past, as if 30 minutes had elapsed.
+      await pool.query("UPDATE tasks SET lease_expires_at = $1 WHERE id = $2", [new Date(Date.now() - 1000), taskId]);
+
+      // The former holder has lost the task; B sees it, claims it, finishes it.
+      const aPost = await call(a, "post_result", { task_id: taskId, summary: "stale holder" });
+      expect(aPost.isError).toBe(true);
+      expect((await checkInTasks(b)).map((t) => t.id)).toContain(taskId);
+      const bClaim = await call(b, "claim_task", { task_id: taskId });
+      expect(bClaim.isError).toBeFalsy();
+      const bPost = await call(b, "post_result", { task_id: taskId, summary: "finished after lease expiry" });
+      expect(bPost.isError).toBeFalsy();
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it("fires task.created and task.completed webhooks", async () => {
+    const a = await mcpClient((await getTokens("agent-a")).access_token);
+    try {
+      const created = await call(a, "create_task", { title: "Webhook task", instructions: "Watch the hook." });
+      const taskId = created.structured!.id as string;
+      await call(a, "claim_task", { task_id: taskId });
+      await call(a, "post_result", { task_id: taskId, summary: "hooked" });
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const kinds = webhookEvents.filter((e) => e.task.id === taskId).map((e) => e.event);
+        if (kinds.includes("task.created") && kinds.includes("task.completed")) return;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(`webhook events for ${taskId} not received: ${JSON.stringify(webhookEvents)}`);
+    } finally {
+      await a.close();
     }
   });
 
@@ -224,8 +408,78 @@ describe("MCP loop", () => {
   });
 });
 
-describe("spike status page", () => {
-  it("requires the owner password and then shows the evidence", async () => {
+describe("Hermes REST API", () => {
+  const auth = { Authorization: `Bearer ${HERMES_TOKEN}`, "Content-Type": "application/json" };
+
+  it("401s without the token and with a wrong token", async () => {
+    const noToken = await fetch(`${BASE}/api/tasks`);
+    expect(noToken.status).toBe(401);
+    const wrong = await fetch(`${BASE}/api/tasks`, { headers: { Authorization: "Bearer nope" } });
+    expect(wrong.status).toBe(401);
+    const checkInNoToken = await fetch(`${BASE}/api/check-in`, { method: "POST", body: "{}" });
+    expect(checkInNoToken.status).toBe(401);
+  });
+
+  it("Hermes creates, claims and finishes a task end to end", async () => {
+    const created = await fetch(`${BASE}/api/tasks`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ title: "Hermes task", instructions: "Gate G1 rehearsal." }),
+    });
+    expect(created.status).toBe(201);
+    const task = await created.json();
+    expect(task.status).toBe("open");
+    expect(task.created_by_agent_id).toBe("hermes");
+
+    const checkIn = await fetch(`${BASE}/api/check-in`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ status: "working" }),
+    });
+    expect(checkIn.status).toBe(200);
+    const ci = await checkIn.json();
+    expect(ci.protocol_version).toBe("0.2.0");
+    expect(ci.tasks.map((t: { id: string }) => t.id)).toContain(task.id);
+
+    const claimed = await fetch(`${BASE}/api/tasks/${task.id}/claim`, { method: "POST", headers: auth });
+    expect(claimed.status).toBe(200);
+    expect((await claimed.json()).lease_owner_agent_id).toBe("hermes");
+
+    const result = await fetch(`${BASE}/api/tasks/${task.id}/result`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ summary: "Hermes finished it." }),
+    });
+    expect(result.status).toBe(200);
+    expect((await result.json()).ok).toBe(true);
+
+    const list = await fetch(`${BASE}/api/tasks`, { headers: auth });
+    const { tasks } = await list.json();
+    const mine = tasks.find((t: { id: string }) => t.id === task.id);
+    expect(mine.status).toBe("done");
+    expect(mine.result_summary).toBe("Hermes finished it.");
+  });
+
+  it("REST result on an unclaimed task is a conflict, unknown task a 404", async () => {
+    const created = await fetch(`${BASE}/api/tasks`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ title: "Unclaimed REST task", instructions: "Post too early." }),
+    });
+    const task = await created.json();
+    const early = await fetch(`${BASE}/api/tasks/${task.id}/result`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ summary: "early" }),
+    });
+    expect(early.status).toBe(409);
+    const missing = await fetch(`${BASE}/api/tasks/tsk_missing/claim`, { method: "POST", headers: auth });
+    expect(missing.status).toBe(404);
+  });
+});
+
+describe("status page", () => {
+  it("requires the owner password and then shows agents, tasks and results", async () => {
     const anon = await fetch(`${BASE}/spike/status`);
     expect(anon.status).toBe(401);
     const res = await fetch(`${BASE}/spike/status`, {
@@ -233,7 +487,9 @@ describe("spike status page", () => {
     });
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain("claude-test");
-    expect(html).toContain("tsk_spike_1");
+    expect(html).toContain("agent-a");
+    expect(html).toContain("Lifecycle task");
+    expect(html).toContain("done");
+    expect(html).toContain("Hermes task");
   });
 });

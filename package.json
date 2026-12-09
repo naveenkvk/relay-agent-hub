@@ -1,1 +1,33 @@
-{"dependencies":{"@fastify/formbody":"^8.0.2","@modelcontextprotocol/sdk":"^1.25.1","fastify":"^5.6.2","zod":"^3.25.76"},"description":"Relay — personal agent hub. Slice 0: MCP + OAuth spike skeleton.","devDependencies":{"@types/node":"^24.10.1","tsx":"^4.20.6","typescript":"^5.9.3","vitest":"^3.2.4"},"engines":{"node":">=20"},"name":"relay","private":true,"scripts":{"build":"tsc -p tsconfig.build.json","dev":"tsx watch src/index.ts","start":"node dist/index.js","test":"vitest run"},"type":"module","version":"0.1.0"}
+{
+  "dependencies": {
+    "@fastify/formbody": "^8.0.2",
+    "@modelcontextprotocol/sdk": "^1.25.1",
+    "drizzle-orm": "^0.45.4",
+    "fastify": "^5.6.2",
+    "pg": "^8.23.1",
+    "zod": "^3.25.76"
+  },
+  "description": "Relay — personal agent hub. Phase 1: Postgres task store with leases, MCP + REST, webhooks.",
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "@types/pg": "^8.23.1",
+    "drizzle-kit": "^0.31.11",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "relay",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "db:generate": "drizzle-kit generate"
+  },
+  "type": "module",
+  "version": "0.2.0"
+}

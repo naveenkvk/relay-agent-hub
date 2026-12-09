@@ -2,29 +2,66 @@ import Fastify, { type FastifyInstance } from "fastify";
 import formbody from "@fastify/formbody";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { RelayConfig } from "./config.js";
-import { Store } from "./store.js";
+import { createDb, createPool, runMigrations, type Pool } from "./db/index.js";
+import { RelayStore } from "./db/store.js";
+import { Hub } from "./hub.js";
 import { registerOAuth, verifyAccessToken } from "./oauth.js";
+import { registerApi } from "./api.js";
 import { buildMcpServer } from "./mcp.js";
 
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 
-export async function buildApp(cfg: RelayConfig): Promise<{ app: FastifyInstance; store: Store }> {
-  const store = new Store(cfg.dataFile);
+export interface BuiltApp {
+  app: FastifyInstance;
+  store: RelayStore;
+  hub: Hub;
+  pool: Pool;
+}
+
+export async function buildApp(cfg: RelayConfig, opts?: { pool?: Pool }): Promise<BuiltApp> {
+  const pool = opts?.pool ?? (cfg.databaseUrl ? createPool(cfg.databaseUrl) : undefined);
+  if (!pool) {
+    throw new Error("DATABASE_URL is required (see .env.example)");
+  }
+  await runMigrations(pool);
+  const db = createDb(pool);
+  const store = new RelayStore(db);
+
   const app = Fastify({ logger: true });
+  const hub = new Hub(db, cfg, (msg) => app.log.warn(msg));
+  app.addHook("onClose", async () => {
+    await pool.end();
+  });
 
   await app.register(formbody);
+  // Hermes and other REST clients may POST with a JSON content type and no
+  // body (claim, check-in). Fastify's default parser 400s on that; treat an
+  // empty body as {} instead.
+  app.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body, done) => {
+    const text = (body as string).trim();
+    if (text === "") {
+      done(null, {});
+      return;
+    }
+    try {
+      done(null, JSON.parse(text));
+    } catch (err) {
+      done(err as Error, undefined);
+    }
+  });
   registerOAuth(app, cfg, store);
+  registerApi(app, cfg, hub);
 
-  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 0 }));
+  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 1 }));
   app.get("/", async () => ({ service: "relay", mcp: "/mcp", status: "/spike/status" }));
 
   // --- MCP endpoint (Streamable HTTP, stateless, bearer-protected) ---
   app.all("/mcp", async (req, reply) => {
     const header = req.headers.authorization;
     const token = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
-    const auth = token ? verifyAccessToken(store, token) : null;
+    const auth = token ? await verifyAccessToken(store, token) : null;
     if (!auth) {
       const metadataUrl = `${cfg.publicUrl}/.well-known/oauth-protected-resource`;
       reply.raw.writeHead(401, {
@@ -36,7 +73,7 @@ export async function buildApp(cfg: RelayConfig): Promise<{ app: FastifyInstance
     }
     (req.raw as unknown as { auth: unknown }).auth = auth;
     reply.hijack();
-    const server = buildMcpServer(store);
+    const server = buildMcpServer(hub);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     reply.raw.on("close", () => {
       void transport.close();
@@ -46,7 +83,7 @@ export async function buildApp(cfg: RelayConfig): Promise<{ app: FastifyInstance
     await transport.handleRequest(req.raw, reply.raw, req.body);
   });
 
-  // --- Spike status page (owner-only, HTTP Basic over TLS/tailnet) ---
+  // --- Owner status page (HTTP Basic over TLS/tailnet) ---
   app.get("/spike/status", async (req, reply) => {
     const header = req.headers.authorization;
     let ok = false;
@@ -57,33 +94,42 @@ export async function buildApp(cfg: RelayConfig): Promise<{ app: FastifyInstance
     if (!ok) {
       return reply
         .status(401)
-        .header("WWW-Authenticate", 'Basic realm="Relay spike status"')
+        .header("WWW-Authenticate", 'Basic realm="Relay status"')
         .send("owner password required");
     }
-    const latestByAgent = new Map<string, (typeof store.checkins)[number]>();
-    for (const c of store.checkins) latestByAgent.set(c.agentId, c);
-    const rows = [...latestByAgent.values()]
+    const data = await store.statusData();
+    const agentRows = data.latestCheckins
       .map(
         (c) =>
           `<tr><td>${esc(c.agentLabel)}</td><td>${esc(c.agentId)}</td><td>${esc(c.status)}</td><td>${esc(c.at)}</td></tr>`,
       )
       .join("");
-    const resultRows = store.results
+    const taskRows = data.tasks
       .map(
-        (r) =>
-          `<tr><td>${esc(r.agentLabel)}</td><td>${esc(r.taskId)}</td><td>${esc(r.summary)}</td><td>${esc(r.at)}</td></tr>`,
+        (t) =>
+          `<tr><td>${esc(t.id)}</td><td>${esc(t.title)}</td><td>${esc(t.status)}</td>` +
+          `<td>${esc(t.assigneeAgentId ?? "—")}</td><td>${esc(t.leaseOwnerAgentId ?? "—")}</td>` +
+          `<td>${esc(t.leaseExpiresAt?.toISOString() ?? "—")}</td><td>${esc(t.createdByAgentId)}</td></tr>`,
       )
       .join("");
-    const clientRows = [...store.clients.values()]
+    const resultRows = data.results
+      .map(
+        (r) =>
+          `<tr><td>${esc(r.agentLabel)}</td><td>${esc(r.taskId)}${r.taskTitle ? ` (${esc(r.taskTitle)})` : ""}</td><td>${esc(r.summary)}</td><td>${esc(r.at)}</td></tr>`,
+      )
+      .join("");
+    const clientRows = data.clients
       .map((c) => `<tr><td>${esc(c.client_name ?? "")}</td><td>${esc(c.client_id)}</td></tr>`)
       .join("");
     const html = `<!doctype html>
-<html><head><meta charset="utf-8"><title>Relay — spike status</title>
+<html><head><meta charset="utf-8"><title>Relay — status</title>
 <style>body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}table{border-collapse:collapse;width:100%;margin-bottom:2rem}td,th{border:1px solid #ccc;padding:.4rem .6rem;text-align:left}</style>
 </head><body>
-<h1>Relay — Slice 0 spike status</h1>
+<h1>Relay — status (Phase 1)</h1>
 <h2>Agents that have checked in</h2>
-<table><tr><th>Label</th><th>Agent ID</th><th>Last status</th><th>Last check-in (UTC)</th></tr>${rows || '<tr><td colspan="4">none yet</td></tr>'}</table>
+<table><tr><th>Label</th><th>Agent ID</th><th>Last status</th><th>Last check-in (UTC)</th></tr>${agentRows || '<tr><td colspan="4">none yet</td></tr>'}</table>
+<h2>Tasks</h2>
+<table><tr><th>ID</th><th>Title</th><th>Status</th><th>Assignee</th><th>Lease holder</th><th>Lease expires (UTC)</th><th>Created by</th></tr>${taskRows || '<tr><td colspan="7">none yet</td></tr>'}</table>
 <h2>Results posted</h2>
 <table><tr><th>Agent</th><th>Task</th><th>Summary</th><th>At (UTC)</th></tr>${resultRows || '<tr><td colspan="4">none yet</td></tr>'}</table>
 <h2>Registered OAuth clients</h2>
@@ -92,5 +138,5 @@ export async function buildApp(cfg: RelayConfig): Promise<{ app: FastifyInstance
     return reply.type("text/html").send(html);
   });
 
-  return { app, store };
+  return { app, store, hub, pool };
 }

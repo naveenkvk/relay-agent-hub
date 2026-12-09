@@ -1,17 +1,20 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import type { RelayConfig } from "./config.js";
-import { Store, newId, newSecret, type OAuthClient, type TokenRecord } from "./store.js";
+import type { RelayStore } from "./db/store.js";
+import { newId, newSecret, type OAuthClient, type TokenRecord } from "./store.js";
 
 /**
- * Minimal OAuth 2.1 authorization server for the spike:
+ * Minimal OAuth 2.1 authorization server:
  * authorization code + PKCE (S256 only), dynamic client registration
  * (RFC 7591), discovery metadata (RFC 8414 / RFC 9728), refresh rotation.
  *
- * Deliberately small — one owner, one scope ("relay"). Slice 2 hardens this
- * (CIMD, fine-grained scopes, persistent token store). Endpoints answer in
- * milliseconds locally; Claude's connector budget is 10 s for discovery,
- * registration and token calls (see docs/ANALYSIS.md, C6).
+ * Deliberately small — one owner, one scope ("relay"). Phase 1 moved the
+ * state (clients, codes, tokens) into Postgres, so grants now survive a
+ * server restart; the endpoints, metadata shapes and error strings are
+ * unchanged from Slice 0. Endpoints answer in milliseconds locally;
+ * Claude's connector budget is 10 s for discovery, registration and token
+ * calls (see docs/ANALYSIS.md, C6).
  */
 
 export const RELAY_SCOPE = "relay";
@@ -50,8 +53,8 @@ function slugify(label: string): string {
   return s || "agent";
 }
 
-export function verifyAccessToken(store: Store, token: string): AuthInfo | null {
-  const rec = store.tokens.get(token);
+export async function verifyAccessToken(store: RelayStore, token: string): Promise<AuthInfo | null> {
+  const rec = await store.getToken(token);
   if (!rec || rec.kind !== "access" || rec.revoked || rec.expiresAt < Date.now()) return null;
   return {
     token,
@@ -62,10 +65,10 @@ export function verifyAccessToken(store: Store, token: string): AuthInfo | null 
   };
 }
 
-function issueTokens(
-  store: Store,
+async function issueTokens(
+  store: RelayStore,
   args: { clientId: string; agentId: string; agentLabel: string; scope: string; resource?: string; familyId?: string },
-): { access: TokenRecord; refresh: TokenRecord } {
+): Promise<{ access: TokenRecord; refresh: TokenRecord }> {
   const familyId = args.familyId ?? newId("fam");
   const now = Date.now();
   const access: TokenRecord = {
@@ -90,8 +93,8 @@ function issueTokens(
     expiresAt: now + REFRESH_TTL_MS,
     familyId,
   };
-  store.tokens.set(access.token, access);
-  store.tokens.set(refresh.token, refresh);
+  await store.putToken(access);
+  await store.putToken(refresh);
   return { access, refresh };
 }
 
@@ -105,7 +108,7 @@ function tokenResponse(access: TokenRecord, refresh: TokenRecord) {
   };
 }
 
-export function registerOAuth(app: FastifyInstance, cfg: RelayConfig, store: Store) {
+export function registerOAuth(app: FastifyInstance, cfg: RelayConfig, store: RelayStore) {
   const issuer = cfg.publicUrl;
   const resource = `${cfg.publicUrl}/mcp`;
 
@@ -151,8 +154,7 @@ export function registerOAuth(app: FastifyInstance, cfg: RelayConfig, store: Sto
       scope: typeof body.scope === "string" ? body.scope : RELAY_SCOPE,
       created_at: Math.floor(Date.now() / 1000),
     };
-    store.clients.set(client.client_id, client);
-    store.save();
+    await store.putClient(client);
     return reply.status(201).send({
       client_id: client.client_id,
       ...(client.client_secret ? { client_secret: client.client_secret } : {}),
@@ -169,7 +171,7 @@ export function registerOAuth(app: FastifyInstance, cfg: RelayConfig, store: Sto
   // --- Authorization endpoint: consent screen ---
   app.get("/authorize", async (req, reply) => {
     const q = req.query as Record<string, string | undefined>;
-    const client = q.client_id ? store.clients.get(q.client_id) : undefined;
+    const client = q.client_id ? await store.getClient(q.client_id) : undefined;
     if (!client) return oauthError(reply, 400, "invalid_client", "unknown client_id — register first");
     if (!q.redirect_uri || !client.redirect_uris.includes(q.redirect_uri)) {
       return oauthError(reply, 400, "invalid_redirect_uri", "redirect_uri does not match the registered client");
@@ -208,18 +210,20 @@ ${hidden("resource", q.resource)}
     if (!b.password || !safeEqual(b.password, cfg.ownerPassword)) {
       return oauthError(reply, 403, "access_denied", "wrong owner password");
     }
-    const client = b.client_id ? store.clients.get(b.client_id) : undefined;
+    const client = b.client_id ? await store.getClient(b.client_id) : undefined;
     if (!client || !b.redirect_uri || !client.redirect_uris.includes(b.redirect_uri) || !b.code_challenge) {
       return oauthError(reply, 400, "invalid_request", "consent parameters no longer valid — restart the connection");
     }
     const label = (b.agent_label ?? "").trim() || client.client_name || "agent";
+    const agentId = slugify(label);
     const code = newSecret(24);
-    store.codes.set(code, {
+    await store.upsertAgent(agentId, label);
+    await store.putCode({
       code,
       clientId: client.client_id,
       redirectUri: b.redirect_uri,
       codeChallenge: b.code_challenge,
-      agentId: slugify(label),
+      agentId,
       agentLabel: label,
       scope: b.scope || RELAY_SCOPE,
       resource: b.resource || undefined,
@@ -246,7 +250,7 @@ ${hidden("resource", q.resource)}
         clientSecret = decodeURIComponent(decoded.slice(idx + 1));
       }
     }
-    const client = clientId ? store.clients.get(clientId) : undefined;
+    const client = clientId ? await store.getClient(clientId) : undefined;
     if (!client) return oauthError(reply, 400, "invalid_client", "unknown client");
     if (client.token_endpoint_auth_method !== "none") {
       if (!clientSecret || !client.client_secret || !safeEqual(clientSecret, client.client_secret)) {
@@ -255,16 +259,15 @@ ${hidden("resource", q.resource)}
     }
 
     if (b.grant_type === "authorization_code") {
-      const rec = b.code ? store.codes.get(b.code) : undefined;
+      const rec = b.code ? await store.takeCode(b.code) : undefined;
       if (!rec) return oauthError(reply, 400, "invalid_grant", "unknown authorization code");
-      store.codes.delete(b.code!);
       if (rec.expiresAt < Date.now()) return oauthError(reply, 400, "invalid_grant", "authorization code expired");
       if (rec.clientId !== client.client_id) return oauthError(reply, 400, "invalid_grant", "code was issued to another client");
       if (rec.redirectUri !== b.redirect_uri) return oauthError(reply, 400, "invalid_grant", "redirect_uri mismatch");
       if (!b.code_verifier || pkceChallenge(b.code_verifier) !== rec.codeChallenge) {
         return oauthError(reply, 400, "invalid_grant", "PKCE verification failed");
       }
-      const { access, refresh } = issueTokens(store, {
+      const { access, refresh } = await issueTokens(store, {
         clientId: client.client_id,
         agentId: rec.agentId,
         agentLabel: rec.agentLabel,
@@ -275,15 +278,13 @@ ${hidden("resource", q.resource)}
     }
 
     if (b.grant_type === "refresh_token") {
-      const rec = b.refresh_token ? store.tokens.get(b.refresh_token) : undefined;
+      const rec = b.refresh_token ? await store.getToken(b.refresh_token) : undefined;
       if (!rec || rec.kind !== "refresh" || rec.revoked || rec.expiresAt < Date.now() || rec.clientId !== client.client_id) {
         return oauthError(reply, 400, "invalid_grant", "refresh token is not valid");
       }
       // Rotation: the presented refresh token and its family's access tokens die here.
-      for (const t of store.tokens.values()) {
-        if (t.familyId === rec.familyId) t.revoked = true;
-      }
-      const { access, refresh } = issueTokens(store, {
+      await store.revokeFamily(rec.familyId);
+      const { access, refresh } = await issueTokens(store, {
         clientId: client.client_id,
         agentId: rec.agentId,
         agentLabel: rec.agentLabel,
@@ -299,10 +300,7 @@ ${hidden("resource", q.resource)}
 
   app.post("/revoke", async (req, reply) => {
     const b = (req.body ?? {}) as Record<string, string | undefined>;
-    if (b.token) {
-      const rec = store.tokens.get(b.token);
-      if (rec) rec.revoked = true;
-    }
+    if (b.token) await store.revokeToken(b.token);
     return reply.status(200).send({});
   });
 }

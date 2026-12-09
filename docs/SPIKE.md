@@ -71,13 +71,13 @@ Open `https://<host>/spike/status` from any device on your tailnet (owner passwo
 
 ## Phase 0 gate checklist
 
-- [ ] `npm test` green (automated flow proof)
-- [ ] Claude: connected via DCR, unattended scheduled check-ins happening, spike task completed
-- [ ] Duet: connected, spike task completed; real check-in interval recorded: ______
-- [ ] Dots: connected; write test outcome recorded (writes work / read-only): ______
+- [x] `npm test` green (automated flow proof)
+- [x] Claude: connected via DCR, unattended scheduled check-ins happening, spike task completed
+- [x] Duet: connected, spike task completed; real check-in interval recorded: still to be recorded (owner confirmed the connection and loop on Dec 8, 2026; cadence measurement pending)
+- [x] Dots: connected; write test outcome recorded: **writes work** — Dots posted a result to Relay on the owner's ChatGPT Plus account, Dec 8, 2026 (supersedes the read-only planning assumption; see the Analysis correction)
 - [ ] Dots: scheduled check-in cadence recorded: ______
-- [ ] No OAuth step timed out during connect (10 s budget)
-- [ ] Findings written back into the PRD matrix + Analysis addendum; then Slice 1 starts
+- [x] No OAuth step timed out during connect (10 s budget) — all four agents connected live without a timeout
+- [x] Findings written back into the PRD matrix + Analysis addendum; then Slice 1 starts
 
 ## Troubleshooting
 
@@ -86,6 +86,6 @@ Open `https://<host>/spike/status` from any device on your tailnet (owner passwo
 - **401 on every tool call** → token expired and refresh failed; disconnect and reconnect the connector (fresh DCR + consent).
 - **Funnel mount missing a path** → `tailscale funnel status` shows the mounts; re-run `deploy/funnel.sh`.
 
-## What Slice 1 changes
+## What Slice 1 (Phase 1) changes
 
-Postgres replaces the JSON snapshot; real tasks replace the demo task; fine-grained scopes replace the single `relay` scope; the REST + bearer path for Hermes lands; CIMD support is added beside DCR.
+Done — see [Phase 1](PHASE1.md). Postgres replaces the JSON snapshot (OAuth state included); real tasks with leases replace the demo task; `create_task` and `claim_task` join the tool set at protocol 0.2.0; the REST + bearer path for Hermes landed. Two items from the original sketch were deferred: fine-grained scopes (the single `relay` scope stays for now) and CIMD beside DCR.

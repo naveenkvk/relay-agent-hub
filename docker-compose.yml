@@ -1,16 +1,34 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-relay}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-relay}
+      POSTGRES_DB: ${POSTGRES_DB:-relay}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-relay} -d ${POSTGRES_DB:-relay}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   relay:
     build: .
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     env_file: .env
     environment:
-      DATA_FILE: /data/relay.json
+      # Inside Compose, Postgres is the "postgres" service — this overrides
+      # any DATABASE_URL in .env (which is for running outside Compose).
+      DATABASE_URL: postgres://${POSTGRES_USER:-relay}:${POSTGRES_PASSWORD:-relay}@postgres:5432/${POSTGRES_DB:-relay}
     ports:
       # Localhost only — Tailscale Serve/Funnel proxy to it. Do not publish
       # this port on your router or LAN firewall.
       - "127.0.0.1:3000:3000"
-    volumes:
-      - relay-data:/data
 
 volumes:
-  relay-data:
+  postgres-data:

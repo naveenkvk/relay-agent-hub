@@ -1,0 +1,103 @@
+import { timingSafeEqual } from "node:crypto";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { RelayConfig } from "./config.js";
+import { Hub, HubError } from "./hub.js";
+import type { AgentIdentity } from "./store.js";
+
+/**
+ * REST API for Hermes (PRD Phase 1). Bearer auth with the single HERMES_TOKEN;
+ * every request acts as the fixed agent identity "hermes". Semantics mirror
+ * the MCP tools exactly because both call the same Hub.
+ *
+ * Deployment note: these routes are tailnet-only. deploy/funnel.sh does NOT
+ * mount /api, so the public Funnel surface stays MCP + OAuth + discovery.
+ */
+
+const HERMES: AgentIdentity = { agentId: "hermes", agentLabel: "Hermes" };
+
+function safeEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+const HTTP_STATUS: Record<HubError["code"], number> = {
+  task_not_found: 404,
+  task_done: 409,
+  task_not_claimed: 409,
+  task_not_held: 403,
+  task_assigned_to_other: 403,
+  task_claimed_by_other: 409,
+};
+
+function sendHubError(reply: FastifyReply, err: unknown) {
+  if (err instanceof HubError) {
+    return reply.status(HTTP_STATUS[err.code]).send({ error: err.code, message: err.message });
+  }
+  return reply.status(500).send({ error: "internal_error", message: err instanceof Error ? err.message : String(err) });
+}
+
+export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
+  async function requireHermes(req: FastifyRequest, reply: FastifyReply): Promise<boolean> {
+    if (!cfg.hermesToken) {
+      await reply.status(503).send({ error: "rest_api_disabled", message: "HERMES_TOKEN is not configured" });
+      return false;
+    }
+    const header = req.headers.authorization;
+    const token = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
+    if (!token || !safeEqual(token, cfg.hermesToken)) {
+      await reply.status(401).send({ error: "unauthorized" });
+      return false;
+    }
+    return true;
+  }
+
+  app.post("/api/check-in", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const b = (req.body ?? {}) as { status?: string; usage?: unknown; kb_cursor?: string };
+    return reply.send(await hub.checkIn(HERMES, b));
+  });
+
+  app.get("/api/tasks", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    return reply.send({ tasks: await hub.listTasksFor(HERMES) });
+  });
+
+  app.post("/api/tasks", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const b = (req.body ?? {}) as { title?: string; instructions?: string; assignee_agent_id?: string };
+    if (!b.title || !b.instructions) {
+      return reply.status(400).send({ error: "invalid_request", message: "title and instructions are required" });
+    }
+    const task = await hub.createTask(HERMES, {
+      title: b.title,
+      instructions: b.instructions,
+      assigneeAgentId: b.assignee_agent_id,
+    });
+    return reply.status(201).send(task);
+  });
+
+  app.post("/api/tasks/:id/claim", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const { id } = req.params as { id: string };
+    try {
+      return reply.send(await hub.claimTask(HERMES, id));
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
+  });
+
+  app.post("/api/tasks/:id/result", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const { id } = req.params as { id: string };
+    const b = (req.body ?? {}) as { summary?: string };
+    if (!b.summary) {
+      return reply.status(400).send({ error: "invalid_request", message: "summary is required" });
+    }
+    try {
+      return reply.send(await hub.postResult(HERMES, id, b.summary));
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
+  });
+}

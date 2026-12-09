@@ -17,7 +17,7 @@ This document covers how Relay is built. For why it exists and what "done" looks
 
 ## System overview and architecture
 
-Relay is one NestJS service in front of one Postgres database, run with Docker Compose. Cloud agents reach it through Tailscale Funnel; local agents and the owner's dashboard use the private tailnet.
+Relay is one Fastify service in front of one Postgres database, run with Docker Compose. Cloud agents reach it through Tailscale Funnel; local agents and the owner's dashboard use the private tailnet.
 
 Every agent reaches one Relay service, which keeps all state in one Postgres. Cloud agents come in through Funnel; local agents and the owner stay on the tailnet.
 
@@ -38,7 +38,7 @@ flowchart TB
     Hermes --> Tailnet
     Custom --> Tailnet
 
-    subgraph Relay["Relay service: NestJS in Docker, one process"]
+    subgraph Relay["Relay service: Fastify in Docker, one process"]
         direction TB
         subgraph Interfaces[" "]
             direction LR
@@ -99,7 +99,7 @@ A wake adapter tells an agent that new work is waiting. Relay supports four kind
 | Agent | Transport | Auth | Check-in interval | Wake | Notes |
 | --- | --- | --- | --- | --- | --- |
 | Muse | MCP | OAuth 2.1 via DCR (static public client as fallback) | 5 min (configurable) | none | Check-ins run as scheduled jobs; the owner enables background use of the connector. Cloud connections arrive through Funnel — Muse's cloud cannot join the tailnet; the tailnet route fits only an agent running on the owner's own machines or VM. Boss by default |
-| Dots | MCP (custom MCP server plugin) | OAuth + DCR | 30 min minimum (the dot's own scheduled tasks) | none | Added on chatgpt.com in a browser. Owner is on ChatGPT Plus ($20): Dots itself is included at no extra cost (since Dec 2, 2026), but the connector is read/fetch-only on Plus — Dots can check in and read, but cannot claim, post results, ask the owner, or create tasks. Relay annotates its read tools `readOnlyHint` so Dots receives exactly the read set |
+| Dots | MCP (custom MCP server plugin) | OAuth + DCR | 30 min minimum (the dot's own scheduled tasks) | none | Added on chatgpt.com in a browser. Owner is on ChatGPT Plus ($20): Dots itself is included at no extra cost (since Dec 2, 2026). OpenAI's help center said Plus would be read/fetch-only, but the owner's Phase 0 test on Dec 8, 2026 proved otherwise on his account — Dots posted a result to Relay successfully. Dots therefore gets the full tool set, and the backup-boss role is not blocked by the plan gate. Relay still annotates its read tools `readOnlyHint` (accurate metadata) and its write tools as writes, for every agent |
 | Duet | MCP (Claude custom connector, shared with the Claude account) | OAuth + DCR or CIMD | Duet-controlled (background checks on its own schedule; not configurable) | none | Async work only; refuses blanket "do anything" permissions. Nothing can wake Duet; it picks up work on its own background check |
 | Hermes | MCP (local) or REST | Bearer token | Configurable (cron) | webhook | Local executor and curator |
 | Custom | MCP or REST | OAuth or bearer | Agent-defined | webhook or none | Capability flags declared at registration |
@@ -342,8 +342,8 @@ Relay is sized for one owner and up to 20 agents on a single small machine.
 
 ### Stack
 
-- **Service:** NestJS (TypeScript), official MCP TypeScript SDK, one process serving MCP, REST, OAuth and the dashboard API.
-- **Database:** PostgreSQL 16 + pgvector; Prisma or Drizzle for migrations.
+- **Service:** Fastify (TypeScript; swapped from the original NestJS plan in Slice 0, owner's call), official MCP TypeScript SDK, one process serving MCP, REST, OAuth and the dashboard API.
+- **Database:** PostgreSQL 16 + pgvector; Drizzle for migrations.
 - **Jobs:** pg-boss (Postgres-backed queue) for wakes, lease expiry, retries and digests; no Redis needed.
 - **Dashboard:** React PWA served by the same service; Web Push via VAPID.
 - **Exposure:** Tailscale Funnel for the public routes; tailnet-only for the dashboard.
@@ -382,13 +382,15 @@ Each gate is a demo the owner runs, not a code review: if the gate's scenario do
 
 **Phase 0 — Feasibility spike (week 0).** Before Phase 1, stand up a toy MCP server exposing only `check_in`, behind Funnel, and prove each cloud agent can (a) connect and register (DCR or CIMD), (b) call `check_in` unattended on a schedule, and (c) act on a returned task. Record the cadence each platform actually allows (Duet's is its own and cannot be set), test on the owner's own ChatGPT Plus account whether any Relay write tool works through Dots (OpenAI's pages disagree; its help center says Plus is read/fetch only), and confirm Relay's OAuth endpoints answer within Claude's 10-second discovery/registration/token budget. Any agent that fails moves to a degraded role (read-only or owner-mediated) and the adapter matrix is updated before Phase 1 starts. Findings so far are in [Analysis](ANALYSIS.md).
 
+**Status (Dec 8, 2026): Phase 0 complete.** The owner connected all four agents (Muse, Dots, Duet, Hermes) to the live Slice 0 server and each completed the spike loop; the Dots write test came back positive (writes work on Plus). Duet's and Dots' real check-in cadences are still to be recorded. **Phase 1 (core hub) is built** — Postgres task store with leases, full MCP task tools at protocol 0.2.0, Hermes REST + bearer path, minimal webhooks — see [Phase 1](PHASE1.md); it awaits the owner's upgrade of the live deployment (agents reconnect once, because Slice 0 grants were memory-only) and the Gate G1 demo.
+
 ### Risks
 
 | Risk | Likelihood | Impact | Mitigation |
 | --- | --- | --- | --- |
 | Consumer platforms change connector rules or check-in limits | High | High | Store limits per agent; adapter layer per platform; re-test on each platform release |
 | A platform's connector does not support the OAuth flow Relay offers | Low | High | Verified Dec 8, 2026: Claude, Duet and Muse all support OAuth with DCR; CIMD and pre-registered clients kept as fallbacks; bearer over tailnet for local agents. Residual risk is per-client quirks (e.g. Claude's 10 s endpoint budget), tested in Phase 0 |
-| Dots runs on the owner's ChatGPT Plus plan, where custom MCP write tools are blocked (read/fetch only) | Certain on the current plan | High | Dots takes a read-only role and cannot be backup boss through Relay, unless OpenAI changes the gate or a Phase 0 test on the owner's account shows writes working. The owner has ruled out paid upgrades (see the cost constraint under Deployment) |
+| Dots runs on the owner's ChatGPT Plus plan, where OpenAI's help center said custom MCP write tools are blocked (read/fetch only) | Resolved Dec 8, 2026 (was: certain on the current plan) | High | The owner's Phase 0 test on his own account showed Dots posting a result successfully, so writes work and Dots keeps the full tool set; the backup-boss role is not blocked by the plan gate. Residual risk: OpenAI could change Plus behavior later — if writes ever start failing, Dots falls back to a read-only role and the boss writes results back for it. The owner has ruled out paid upgrades (see the cost constraint under Deployment) |
 | Duet's hourly polling makes multi-agent chains slow | High | Medium | Give Duet only async tasks; boss routes urgent work to wakeable agents |
 | Knowledge base poisoned by injected content | Medium | High | Propose-then-curate; trust levels; owner approval for owner-only namespaces |
 | Laptop or home box goes offline | Medium | Medium | Agents retry next check-in; move to always-on box in phase 4; health alerts |
@@ -398,7 +400,7 @@ Each gate is a demo the owner runs, not a code review: if the gate's scenario do
 
 - [x] Does Dots' wake subscription follow a standard (MCP resource subscription or a webhook lease)? **Answered Dec 8, 2026: no such mechanism found in OpenAI's documentation or supported MCP client features; Dots wake is `none`, and dots poll via their own scheduled tasks.**
 - [ ] Can Duet call tools on a custom connector during scheduled background runs, or only while the user is chatting? **Partly answered Dec 8, 2026: Duet uses the Claude account's connectors proactively during its background work, but the cadence is Duet's own and cannot be configured or triggered externally; Phase 0 measures the real interval.**
-- [x] Which ChatGPT plan is Dots on? **Answered Dec 8, 2026: ChatGPT Plus ($20/mo). Dots is included at no extra cost, but custom MCP is read/fetch-only on Plus, so Dots participates read-only; see the Analysis addendum.**
+- [x] Which ChatGPT plan is Dots on? **Answered Dec 8, 2026: ChatGPT Plus ($20/mo). Dots is included at no extra cost. The help center's read/fetch-only restriction for Plus did not hold on the owner's account — his Phase 0 test that night showed Dots posting a result to Relay — so Dots participates fully, including the backup-boss path; see the Analysis addendum and its correction.**
 - [ ] Which embedding model: hosted (sends KB text out) or local (more setup, stays private)?
 - [ ] Should OpenClaw replace Hermes as the local executor and curator, or run alongside it?
 - [ ] Should the boss role be fixed (Muse) or chosen per goal based on the request's channel?

@@ -4,4 +4,4 @@ import { buildApp } from "./server.js";
 const cfg = configFromEnv();
 const { app } = await buildApp(cfg);
 await app.listen({ port: cfg.port, host: "0.0.0.0" });
-app.log.info(`Relay Slice 0 listening locally on :${cfg.port}, public URL ${cfg.publicUrl}`);
+app.log.info(`Relay Phase 1 listening locally on :${cfg.port}, public URL ${cfg.publicUrl}`);

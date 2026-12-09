@@ -11,6 +11,7 @@ Relay is a self-hosted hub that lets one orchestrator agent hand work to other a
 | [Analysis](docs/ANALYSIS.md) | Claim-by-claim verification of the plan's load-bearing assumptions, with sources and corrections | You want to know which assumptions are proven, corrected or still open |
 | [Spike Runbook](docs/SPIKE.md) | Slice 0: what the spike proves, owner setup steps, per-agent connect instructions and setup messages, Phase 0 gate checklist | You are running the Phase 0 spike |
 | [Feature Wishlist](docs/WISHLIST.md) | Ideas beyond v1 that are not in scope yet, each marked with how much of it the PRD already covers | You are deciding what to build after v1 |
+| [Phase 1](docs/PHASE1.md) | Core hub: Postgres task store with leases, full MCP task tools, Hermes REST API, webhooks; upgrade steps, 0.2.0 setup message, Gate G1 demo | You are upgrading the live deployment or running Gate G1 |
 
 ## At a glance
 
@@ -30,7 +31,7 @@ flowchart TB
     Duet --> Funnel
     Hermes --> Tailnet
     Custom --> Tailnet
-    subgraph Relay["Relay service (NestJS, Docker)"]
+    subgraph Relay["Relay service (Fastify, Docker)"]
         MCP["MCP server"]
         OAuth["OAuth 2.1"]
         REST["REST + webhooks"]
@@ -49,4 +50,4 @@ flowchart TB
 
 ## Status
 
-Slice 0 (the Phase 0 spike) is built: an OAuth-protected MCP server with `check_in` and `post_result`, an automated end-to-end proof in `test/spike.test.ts`, and Docker + Tailscale deployment in [the spike runbook](docs/SPIKE.md). Live per-agent connection proofs are the remaining Phase 0 gate items.
+Phase 0 is complete (Dec 8, 2026): all four agents — Muse, Dots, Duet, Hermes — connected to the live Slice 0 server and completed the spike loop, and the Dots write test on ChatGPT Plus came back positive. Phase 1 (core hub) is built: Postgres task store with leases, the full MCP task loop at protocol 0.2.0, the Hermes REST API and minimal webhooks — see [Phase 1](docs/PHASE1.md). It awaits the owner's upgrade of the live deployment (agents reconnect once) and the Gate G1 demo.

@@ -1,11 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
 
 /**
- * Spike-grade state store: in-memory maps with an optional JSON snapshot.
- * Slice 1 replaces this with Postgres (see PRD data model); the shapes here
- * deliberately mirror the PRD tables so the swap is mechanical.
+ * Shared record shapes. Slice 0 kept these in an in-memory store; Phase 1
+ * persists them in Postgres (see src/db/store.ts). The shapes are unchanged
+ * so the OAuth layer's behavior and wire formats did not move.
  */
 
 export interface OAuthClient {
@@ -62,10 +60,9 @@ export interface ResultRecord {
   at: string;
 }
 
-interface Snapshot {
-  clients: OAuthClient[];
-  results: ResultRecord[];
-  checkins: CheckInRecord[];
+export interface AgentIdentity {
+  agentId: string;
+  agentLabel: string;
 }
 
 export function newId(prefix: string): string {
@@ -74,44 +71,4 @@ export function newId(prefix: string): string {
 
 export function newSecret(bytes = 32): string {
   return randomBytes(bytes).toString("base64url");
-}
-
-export class Store {
-  clients = new Map<string, OAuthClient>();
-  codes = new Map<string, AuthCode>();
-  tokens = new Map<string, TokenRecord>();
-  checkins: CheckInRecord[] = [];
-  results: ResultRecord[] = [];
-
-  constructor(private dataFile?: string) {
-    this.load();
-  }
-
-  private load() {
-    if (!this.dataFile) return;
-    try {
-      const snap = JSON.parse(readFileSync(this.dataFile, "utf8")) as Snapshot;
-      for (const c of snap.clients ?? []) this.clients.set(c.client_id, c);
-      this.results = snap.results ?? [];
-      this.checkins = snap.checkins ?? [];
-    } catch {
-      // No snapshot yet — start empty.
-    }
-  }
-
-  /** Persist the durable parts (clients + spike evidence). Codes/tokens stay in memory. */
-  save() {
-    if (!this.dataFile) return;
-    const snap: Snapshot = {
-      clients: [...this.clients.values()],
-      results: this.results,
-      checkins: this.checkins.slice(-200),
-    };
-    mkdirSync(dirname(this.dataFile), { recursive: true });
-    writeFileSync(this.dataFile, JSON.stringify(snap, null, 2));
-  }
-
-  hasResult(agentId: string, taskId: string): boolean {
-    return this.results.some((r) => r.agentId === agentId && r.taskId === taskId);
-  }
 }
