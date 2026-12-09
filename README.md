@@ -12,6 +12,7 @@ Relay is a self-hosted hub that lets one orchestrator agent hand work to other a
 | [Spike Runbook](docs/SPIKE.md) | Slice 0: what the spike proves, owner setup steps, per-agent connect instructions and setup messages, Phase 0 gate checklist | You are running the Phase 0 spike |
 | [Feature Wishlist](docs/WISHLIST.md) | Ideas beyond v1 that are not in scope yet, each marked with how much of it the PRD already covers | You are deciding what to build after v1 |
 | [Phase 1](docs/PHASE1.md) | Core hub: Postgres task store with leases, full MCP task tools, Hermes REST API, webhooks; upgrade steps, 0.2.0 setup message, Gate G1 demo | You are upgrading the live deployment or running Gate G1 |
+| [Phase 2](docs/PHASE2.md) | Approval queue (`ask_owner`, AP-6 payload binding), owner PWA with Web Push, Hermes REST parity; upgrade steps, 0.3.0 setup messages, Gate G2 demo | You are upgrading to Phase 2 or running Gate G2 |
 
 ## At a glance
 
@@ -50,4 +51,4 @@ flowchart TB
 
 ## Status
 
-Phase 0 is complete (Dec 8, 2026): all four agents — Muse, Dots, Duet, Hermes — connected to the live Slice 0 server and completed the spike loop, and the Dots write test on ChatGPT Plus came back positive. Phase 1 (core hub) is built: Postgres task store with leases, the full MCP task loop at protocol 0.2.0, the Hermes REST API and minimal webhooks — see [Phase 1](docs/PHASE1.md). It awaits the owner's upgrade of the live deployment (agents reconnect once) and the Gate G1 demo.
+Phase 0 is complete (Dec 8, 2026): all four agents — Muse, Dots, Duet, Hermes — connected to the live Slice 0 server and completed the spike loop, and the Dots write test on ChatGPT Plus came back positive. Phase 1 (core hub) is live: Postgres task store with leases, the full MCP task loop at protocol 0.2.0, the Hermes REST API and minimal webhooks — see [Phase 1](docs/PHASE1.md) — and Gate G1 passed on Dec 9, 2026 (Muse created a task over MCP; Hermes claimed and completed it over REST). Phase 2 (consumer agents) is built: the `ask_owner` approval queue with payload-hash binding, the owner PWA with Web Push, and protocol 0.3.0 — see [Phase 2](docs/PHASE2.md); it awaits the owner's upgrade of the live deployment and the Gate G2 demo.

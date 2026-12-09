@@ -1,9 +1,10 @@
 import { bigint, boolean, jsonb, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
 
 /**
- * Relay Phase 1 schema (Postgres). Mirrors the PRD data model, trimmed to
- * what the core hub needs: agents, check-ins, tasks with leases, results,
- * and the OAuth 2.1 server state (clients, codes, tokens).
+ * Relay schema (Postgres). Phase 1: agents, check-ins, tasks with leases,
+ * results, and the OAuth 2.1 server state (clients, codes, tokens).
+ * Phase 2 adds the approvals queue (AP-1..AP-6) and Web Push subscriptions
+ * (NT-1).
  */
 
 export const agents = pgTable("agents", {
@@ -88,4 +89,43 @@ export const oauthTokens = pgTable("oauth_tokens", {
   expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
   familyId: text("family_id").notNull(),
   revoked: boolean("revoked").notNull().default(false),
+});
+
+export const approvals = pgTable("approvals", {
+  id: text("id").primaryKey(),
+  agentId: text("agent_id").notNull(),
+  agentLabel: text("agent_label").notNull(),
+  /** Optional task this question/approval belongs to. */
+  taskId: text("task_id"),
+  /** question | approval */
+  kind: text("kind").notNull(),
+  prompt: text("prompt").notNull(),
+  context: text("context"),
+  /** Choices offered to the owner for a question (AP-1). */
+  options: jsonb("options").$type<string[]>(),
+  defaultOption: text("default_option"),
+  /** For kind=approval: the exact action the agent wants to execute (AP-6). */
+  actionPayload: text("action_payload"),
+  /** SHA-256 hex of action_payload; the approval binds to this hash. */
+  actionHash: text("action_hash"),
+  /** pending | approved | denied | answered | expired */
+  status: text("status").notNull().default("pending"),
+  /** For questions: the option the owner picked. */
+  decision: text("decision"),
+  /** Free-text note from the owner, delivered with the answer. */
+  note: text("note"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  decidedAt: timestamp("decided_at", { withTimezone: true }),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  /** Set when the answer has been handed to the agent in a check-in (deliver once). */
+  deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+});
+
+export const pushSubscriptions = pgTable("push_subscriptions", {
+  id: serial("id").primaryKey(),
+  endpoint: text("endpoint").notNull().unique(),
+  /** { p256dh, auth } as issued by the browser's PushManager. */
+  keys: jsonb("keys").$type<{ p256dh: string; auth: string }>().notNull(),
+  deviceLabel: text("device_label"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });

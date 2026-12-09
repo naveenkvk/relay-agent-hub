@@ -265,9 +265,9 @@ describe("MCP task lifecycle", () => {
       expect(taskId).toMatch(/^tsk_/);
       expect(created.structured!.status).toBe("open");
 
-      // check_in at protocol 0.2.0 shows the open task to both agents.
+      // check_in at the current protocol (0.3.0 since Phase 2) shows the open task to both agents.
       const probe = await call(a, "check_in", { status: "idle" });
-      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.2.0");
+      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.3.0");
       expect((await checkInTasks(a)).map((t) => t.id)).toContain(taskId);
       expect((await checkInTasks(b)).map((t) => t.id)).toContain(taskId);
 
@@ -438,7 +438,7 @@ describe("Hermes REST API", () => {
     });
     expect(checkIn.status).toBe(200);
     const ci = await checkIn.json();
-    expect(ci.protocol_version).toBe("0.2.0");
+    expect(ci.protocol_version).toBe("0.3.0");
     expect(ci.tasks.map((t: { id: string }) => t.id)).toContain(task.id);
 
     const claimed = await fetch(`${BASE}/api/tasks/${task.id}/claim`, { method: "POST", headers: auth });

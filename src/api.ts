@@ -5,9 +5,10 @@ import { Hub, HubError } from "./hub.js";
 import type { AgentIdentity } from "./store.js";
 
 /**
- * REST API for Hermes (PRD Phase 1). Bearer auth with the single HERMES_TOKEN;
- * every request acts as the fixed agent identity "hermes". Semantics mirror
- * the MCP tools exactly because both call the same Hub.
+ * REST API for Hermes (PRD Phase 1; Phase 2 adds /api/ask). Bearer auth with
+ * the single HERMES_TOKEN; every request acts as the fixed agent identity
+ * "hermes". Semantics mirror the MCP tools exactly because both call the
+ * same Hub.
  *
  * Deployment note: these routes are tailnet-only. deploy/funnel.sh does NOT
  * mount /api, so the public Funnel surface stays MCP + OAuth + discovery.
@@ -75,6 +76,34 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       assigneeAgentId: b.assignee_agent_id,
     });
     return reply.status(201).send(task);
+  });
+
+  app.post("/api/ask", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const b = (req.body ?? {}) as {
+      kind?: string;
+      prompt?: string;
+      context?: string;
+      options?: string[];
+      default_option?: string;
+      task_id?: string;
+      action_payload?: string;
+    };
+    if ((b.kind !== "question" && b.kind !== "approval") || !b.prompt) {
+      return reply
+        .status(400)
+        .send({ error: "invalid_request", message: "kind ('question' | 'approval') and prompt are required" });
+    }
+    const approval = await hub.askOwner(HERMES, {
+      kind: b.kind,
+      prompt: b.prompt,
+      context: b.context,
+      options: b.options,
+      defaultOption: b.default_option,
+      taskId: b.task_id,
+      actionPayload: b.action_payload,
+    });
+    return reply.status(201).send(approval);
   });
 
   app.post("/api/tasks/:id/claim", async (req, reply) => {

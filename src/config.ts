@@ -13,6 +13,13 @@ export interface RelayConfig {
   webhookUrl?: string;
   /** Task lease length in milliseconds (TASK_LEASE_MINUTES, default 30). */
   leaseMs: number;
+  /** Approval/question expiry in milliseconds (APPROVAL_EXPIRY_HOURS, default 24h). */
+  approvalExpiryMs?: number;
+  /** Web Push VAPID keys (NT-1). Push is disabled unless both are set. */
+  vapidPublicKey?: string;
+  vapidPrivateKey?: string;
+  /** VAPID subject (mailto: URL). Defaults to mailto:relay@localhost. */
+  vapidSubject?: string;
 }
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig {
@@ -23,6 +30,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig
     throw new Error("OWNER_PASSWORD is required (see .env.example)");
   }
   const leaseMinutes = Number(env.TASK_LEASE_MINUTES ?? 30);
+  const approvalExpiryHours = Number(env.APPROVAL_EXPIRY_HOURS ?? 24);
   return {
     publicUrl,
     port,
@@ -31,5 +39,10 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig
     hermesToken: env.HERMES_TOKEN || undefined,
     webhookUrl: env.WEBHOOK_URL || undefined,
     leaseMs: (Number.isFinite(leaseMinutes) && leaseMinutes > 0 ? leaseMinutes : 30) * 60_000,
+    approvalExpiryMs:
+      (Number.isFinite(approvalExpiryHours) && approvalExpiryHours > 0 ? approvalExpiryHours : 24) * 3_600_000,
+    vapidPublicKey: env.VAPID_PUBLIC_KEY || undefined,
+    vapidPrivateKey: env.VAPID_PRIVATE_KEY || undefined,
+    vapidSubject: env.VAPID_SUBJECT || undefined,
   };
 }

@@ -37,6 +37,26 @@ const taskViewSchema = {
   completed_at: z.string().nullable(),
 };
 
+const approvalViewSchema = {
+  id: z.string(),
+  agent_id: z.string(),
+  agent_label: z.string(),
+  task_id: z.string().nullable(),
+  kind: z.string(),
+  prompt: z.string(),
+  context: z.string().nullable(),
+  options: z.array(z.string()).nullable(),
+  default_option: z.string().nullable(),
+  action_payload: z.string().nullable(),
+  action_hash: z.string().nullable(),
+  status: z.string(),
+  decision: z.string().nullable(),
+  note: z.string().nullable(),
+  created_at: z.string(),
+  decided_at: z.string().nullable(),
+  expires_at: z.string(),
+};
+
 export function buildMcpServer(hub: Hub): McpServer {
   const server = new McpServer({ name: "relay", version: PROTOCOL_VERSION });
 
@@ -63,7 +83,14 @@ export function buildMcpServer(hub: Hub): McpServer {
         tasks: z.array(
           z.object({ id: z.string(), title: z.string(), instructions: z.string() }),
         ),
-        answers: z.array(z.object({ approval_id: z.string(), decision: z.string(), note: z.string().optional() })),
+        answers: z.array(
+          z.object({
+            approval_id: z.string(),
+            decision: z.string(),
+            note: z.string().optional(),
+            action_payload: z.string().optional(),
+          }),
+        ),
         kb_changes: z.array(z.object({ doc: z.string(), version: z.number(), summary: z.string() })),
         next_kb_cursor: z.string(),
         next_check_in_by: z.string(),
@@ -151,6 +178,48 @@ export function buildMcpServer(hub: Hub): McpServer {
         return {
           content: [{ type: "text" as const, text: JSON.stringify(out) }],
           structuredContent: out,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "ask_owner",
+    {
+      title: "Ask the owner a question or request approval",
+      description:
+        "Raise a question or an approval request in the owner's queue. The answer arrives in your next check_in's answers. For kind=approval, pass action_payload with the exact action you want to run: the approval binds to its hash, the approved payload is returned to you verbatim, and any change to the payload needs a new approval.",
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        kind: z.enum(["question", "approval"]).describe("question: you need information or a choice. approval: you need permission to execute an action."),
+        prompt: z.string().describe("The question, or what you want approval to do."),
+        context: z.string().optional().describe("Background the owner needs to decide."),
+        options: z.array(z.string()).optional().describe("For questions: the choices to offer the owner."),
+        default_option: z.string().optional().describe("The option to use if the owner does not answer before expiry."),
+        task_id: z.string().optional().describe("The task this belongs to, if any."),
+        action_payload: z
+          .string()
+          .optional()
+          .describe("For approvals: the exact payload to execute if approved (the message to send, the command to run)."),
+      },
+      outputSchema: approvalViewSchema,
+    },
+    async (args, extra) => {
+      try {
+        const approval = await hub.askOwner(agentFrom(extra), {
+          kind: args.kind,
+          prompt: args.prompt,
+          context: args.context,
+          options: args.options,
+          defaultOption: args.default_option,
+          taskId: args.task_id,
+          actionPayload: args.action_payload,
+        });
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(approval) }],
+          structuredContent: approval,
         };
       } catch (err) {
         return toolError(err);

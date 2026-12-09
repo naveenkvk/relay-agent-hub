@@ -1,5 +1,7 @@
 # Phase 1 — Core Hub
 
+> **Status: live since Dec 8, 2026; Gate G1 passed Dec 9, 2026** (Muse created a validation task over MCP, Hermes claimed and completed it over REST). Superseded by [Phase 2](PHASE2.md) — upgrade from this build straight to Phase 2; the Phase 2 doc has the current steps.
+
 Phase 1 turns the Slice 0 skeleton into the real hub: tasks live in Postgres with a lease-based lifecycle, the MCP tool set grows to the full task loop, Hermes gets its REST + bearer path, and task events can fire a webhook. Protocol version is now **0.2.0**.
 
 ## What changed
