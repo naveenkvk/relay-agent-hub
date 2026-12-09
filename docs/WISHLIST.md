@@ -44,3 +44,23 @@ Copied from the Wishlist section of the Relay Intent & PRD doc, Dec 9, 2026. Unl
 **Open question.** Should facts already served to an agent be flagged as "exposed to" that vendor, so the owner knows what can no longer be un-shared?
 
 **In the PRD and code today:** nothing. Phase 3's knowledge base has no per-agent visibility: every connected agent can read and search every document. The closest existing pieces are the KB-7 owner gate, which only controls who may *write* `profile/` and `decisions/`, and the check-in change feed (KB-6), which W-1.3 would need to filter.
+
+## W-2: Friendlier, more readable owner pages
+
+Dec 9, 2026 · Naveen
+
+Today the owner approvals page (`/owner/`) and the status page (`/spike/status`) are plain HTML tables with UTC times and raw IDs. These ideas make both easier to read at a glance, especially on a phone.
+
+| ID | Idea | What it would do |
+| --- | --- | --- |
+| W-2.1 | **Plain-language approval cards** | Lead each approval with what the agent wants to do ("Muse wants to email Dana"), with the raw payload behind a "Show details" toggle. |
+| W-2.2 | **Local and relative times** | Show "10 min ago" or the owner's own time zone instead of UTC. |
+| W-2.3 | **Clear decision buttons and risk badges** | A green Approve and red Deny, plus a badge on anything that spends, sends or deletes. |
+| W-2.4 | **Dark mode** | Follow the device's light or dark setting. |
+| W-2.5 | **Summary strip** | At the top of the status page: agents online, tasks running, items waiting on the owner, and who holds the boss lease. |
+| W-2.6 | **Agent cards** | A green, amber or red dot per agent with a friendly name, instead of a table row keyed by agent ID. |
+| W-2.7 | **Goal view** | Tasks grouped under their goal as a small tree, so a delegation chain reads as one story. |
+| W-2.8 | **Readable results and filters** | Short result summaries with "Show more", and filter chips for status and agent. |
+| W-2.9 | **Auto-refresh** | The page updates every few seconds without a manual reload. |
+
+**In the PRD:** partly. NT-2 calls for an installable PWA dashboard and the stack names a React PWA; ST-1 and ST-2 cover per-agent status and last and next expected check-in, which W-2.6 would display. The readability changes themselves (plain-language cards, local times, risk badges, dark mode, summary strip, goal tree, filters, auto-refresh) are new.
