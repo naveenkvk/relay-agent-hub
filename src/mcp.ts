@@ -174,6 +174,7 @@ export function buildMcpServer(hub: Hub): McpServer {
           .array(
             z.object({
               agent_id: z.string(),
+              label: z.string(),
               last_check_in_at: z.string().nullable(),
               wake_mode: z.string(),
               expected_cadence_minutes: z.number().nullable(),
@@ -559,6 +560,7 @@ export function buildMcpServer(hub: Hub): McpServer {
         agents: z.array(
           z.object({
             agent_id: z.string(),
+            label: z.string(),
             last_check_in_at: z.string().nullable(),
             wake_mode: z.string(),
             expected_cadence_minutes: z.number().nullable(),

@@ -4,9 +4,12 @@ Phase 5 picks up the five self-contained items from the
 [Wishlist](WISHLIST.md) that needed no new external dependency and no
 unresolved design work: approval rules (#4 / AP-5), audit & replay (#5),
 KB hygiene (#10), budget & usage caps (#8), and agent routing by track
-record (#1, the track-record half). Protocol version is now **0.6.0**.
-Phase 4 is built; Gate G4 remains longitudinal and owner-side, as does
-the Gate G3 demo.
+record (#1, the track-record half) — plus, added by the owner mid-build,
+**W-2 (friendlier, more readable owner pages)**, all nine items applied
+to both owner pages. Protocol version is now **0.6.0**. Phase 4 is
+built; Gate G4 remains longitudinal and owner-side, as does the Gate G3
+demo. **W-1 (trust tiers and compartments) is deliberately not in this
+build** — see Deferred; it remains the next agreed P1.
 
 ## What shipped
 
@@ -79,6 +82,57 @@ the Gate G3 demo.
   and shapes are unchanged except the additive fields above; the
   migration is additive only, so the upgrade applies cleanly on the
   live Phase 4 database (verified by the upgrade simulation in Tests).
+
+## Friendlier owner pages (W-2)
+
+Both owner pages — the approvals PWA at `/owner/` and the status page
+at `/spike/status` — were rebuilt for readability, sharing one helper
+module (`src/ui.ts`). Owner auth, the session cookie and the push flow
+are untouched. Item by item:
+
+- **W-2.1 Plain-language approval cards.** Each pending card on
+  `/owner/` now leads with one plain sentence — "Muse wants to: Send
+  the payment and delete the draft?" (or "Dots asks: …" for questions)
+  — and the context, raw payload and its sha256 sit behind a
+  **Show details** `<details>` toggle. The AP-6 binding is presentational
+  only: approving still authorizes exactly the payload in the details.
+- **W-2.2 Local and relative times.** Every timestamp on both pages
+  renders server-side as a relative time ("10 min ago", "in 5 min") in a
+  `<time data-rel>` element; the shared client script re-renders it as
+  relative + the viewer's own local time ("10 min ago · Dec 9, 2:41 PM")
+  and keeps it fresh. No raw UTC strings remain on either page.
+- **W-2.3 Decision buttons and risk badges.** Approve/Deny keep their
+  green/red styling (now also dark-mode aware), and a card whose prompt,
+  payload or context mentions spending, sending or deleting carries a
+  visible badge — "⚠ spends money", "⚠ sends a message", "⚠ deletes
+  data" — matched on plain keywords, so the badge never claims more
+  than the text says.
+- **W-2.4 Dark mode.** Both pages ship a
+  `@media (prefers-color-scheme: dark)` palette and follow the device
+  setting automatically; there is no toggle to get out of sync.
+- **W-2.5 Summary strip.** The status page opens with four stats:
+  agents online (fresh, non-stale roster entries) of the total, tasks
+  running (claimed), items waiting on the owner (pending approvals +
+  pending KB proposals), and the boss lease holder by friendly name.
+- **W-2.6 Agent cards.** The ID-keyed roster table is now a row of
+  cards: a green/amber/red status dot (green = fresh, amber = STALE,
+  red = never checked in or silent over 24h), the agent's friendly
+  label first with its id small beside it, wake mode, expected cadence
+  and a relative last-check-in.
+- **W-2.7 Goal view.** The flat task table on the status page is
+  replaced by tasks grouped under their `goal_id` (plus a "(no goal)"
+  group), each group rendered as a nested tree by `parent_task_id`, so
+  a delegation chain reads top-down as one story. Replay annotations
+  (`replay of …` / `replayed as …`) ride on the tree nodes.
+- **W-2.8 Readable results and filters.** Result summaries longer than
+  ~140 characters show a short version with a **Show more** toggle for
+  the full text. Filter chips (All / open / claimed / done) at the top
+  of the status page filter both the goal-view nodes and the result
+  rows in place, by their `data-status` attributes.
+- **W-2.9 Auto-refresh.** Both pages reload themselves every 10 seconds
+  via the shared script — but never while the owner is typing in a
+  field or has a details toggle open, so a refresh can't lose a
+  half-written answer or collapse the payload being read.
 
 ## New and changed tools & endpoints
 
@@ -361,6 +415,12 @@ should encode:
 
 Explicitly **not** built in this tranche:
 
+- **W-1 Trust tiers and compartments** — agreed, but not in this build
+  (the owner picked W-2 for this tranche). It **remains the next agreed
+  P1, flagged in its wishlist text as needed before the profile
+  bootstrap or capability aggregation runs on real data** — Phase 3's
+  KB still serves every document to every connected agent, so do not
+  run the bootstrap on real profile data until W-1 lands.
 - **#2 Recurring goals** — needs a scheduler design (Relay has no job
   runner today; check-ins are the only clock).
 - **#3 Glasses input** — blocked on the external VisionClaw dependency.
@@ -378,7 +438,7 @@ Explicitly **not** built in this tranche:
 
 ## Tests
 
-`test/phase5.test.ts` (7 tests) drives the real server over HTTP against
+`test/phase5.test.ts` (10 tests) drives the real server over HTTP against
 a real Postgres with the real MCP SDK client: the new tool surface and
 protocol 0.6.0 (`/healthz` slice 5); approval rules — the owner sets a
 rule through the real owner-page form, an exact agent+category approval
@@ -400,8 +460,14 @@ claim and assignment both refused with `agent_capped`, exactly one
 check-ins, work resuming when the owner clears the cap), and a usage cap
 tripped by `usage.units` reported at check-in; and `list_agents` —
 completion/success/failure counts and average completion time, ranked,
-with the REST twin. The earlier suites (48 tests) stay green, updated
-only to expect protocol 0.6.0 — **55/55 in total**. A live-upgrade
+with the REST twin; and the W-2 owner pages — `relativeTime` unit
+checks, the plain-language lead with the payload behind Show details,
+all three risk badges on a spend/send/delete payload, relative-time
+markup, the dark-mode media query and the auto-refresh script on
+`/owner/`, and the summary strip, dotted agent cards, goal tree,
+Show-more results and filter chips on `/spike/status`. The earlier
+suites (48 tests) stay green, updated only to expect protocol 0.6.0 —
+**58/58 in total**. A live-upgrade
 simulation (Phase 4-shaped database + seeded task/KB document/boss lease
 → the Phase 5 migration applies, every row intact, the seeded done task
 replayable immediately after) was also run for this phase.

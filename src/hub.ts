@@ -164,6 +164,8 @@ export type BossClaimView = {
 
 export type RosterEntry = {
   agent_id: string;
+  /** Friendly display name (W-2.6); falls back to the id when unknown. */
+  label: string;
   last_check_in_at: string | null;
   wake_mode: WakeMode;
   expected_cadence_minutes: number | null;
@@ -457,6 +459,7 @@ export class Hub {
         now.getTime() - row.lastCheckinAt.getTime() > 2 * info.expectedCadenceMinutes * 60_000;
       return {
         agent_id: row.id,
+        label: row.label,
         last_check_in_at: row.lastCheckinAt?.toISOString() ?? null,
         wake_mode: info.wakeMode,
         expected_cadence_minutes: info.expectedCadenceMinutes,

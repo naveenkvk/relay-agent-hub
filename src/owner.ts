@@ -27,9 +27,7 @@ import type { PushService } from "./push.js";
  * controlled and navigator.serviceWorker.ready would never resolve.
  */
 
-function esc(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-}
+import { SHARED_CSS, TIME_AND_REFRESH_SCRIPT, esc, plainLead, riskBadges, timeTag } from "./ui.js";
 
 // --- Owner session cookie ---
 //
@@ -198,14 +196,22 @@ self.addEventListener("notificationclick", (event) => {
 // --- Page rendering ---
 
 function pendingCard(a: ApprovalView): string {
-  const meta = `<p class="meta">${esc(a.agent_label)} (${esc(a.agent_id)}) · ${esc(a.kind)} · asked ${esc(a.created_at)} · expires ${esc(a.expires_at)}${a.task_id ? ` · task ${esc(a.task_id)}` : ""}</p>`;
-  const context = a.context ? `<p class="context">${esc(a.context)}</p>` : "";
-  if (a.kind === "approval") {
-    const payload = a.action_payload
+  // W-2.1: lead with the plain-language version; W-2.2: relative times;
+  // W-2.3: risk badges. The raw payload/context sit behind Show details.
+  const meta = `<p class="meta">${esc(a.agent_label)} (${esc(a.agent_id)}) · ${esc(a.kind)} · asked ${timeTag(a.created_at)} · expires ${timeTag(a.expires_at)}${a.task_id ? ` · task ${esc(a.task_id)}` : ""}${a.category ? ` · category ${esc(a.category)}` : ""}</p>`;
+  const badges = riskBadges(a.prompt, a.action_payload, a.context);
+  const detailsBody = [
+    a.context ? `<p class="context">${esc(a.context)}</p>` : "",
+    a.kind === "approval" && a.action_payload
       ? `<p class="label">Exact action payload (approving authorizes exactly this):</p><pre>${esc(a.action_payload)}</pre><p class="meta">sha256 ${esc(a.action_hash ?? "")}</p>`
-      : "";
+      : "",
+  ].join("");
+  const details = detailsBody
+    ? `<details><summary>Show details</summary>${detailsBody}</details>`
+    : "";
+  if (a.kind === "approval") {
     return `<section class="card">
-<h3>${esc(a.prompt)}</h3>${meta}${context}${payload}
+<h3>${esc(plainLead(a.agent_label, a.kind, a.prompt))}${badges}</h3>${meta}${details}
 <form method="post" action="/owner/decide">
 <input type="hidden" name="id" value="${esc(a.id)}">
 <label>Note (optional)<br><input type="text" name="note"></label>
@@ -220,7 +226,7 @@ function pendingCard(a: ApprovalView): string {
     )
     .join("");
   return `<section class="card">
-<h3>${esc(a.prompt)}</h3>${meta}${context}
+<h3>${esc(plainLead(a.agent_label, a.kind, a.prompt))}${badges}</h3>${meta}${details}
 <form method="post" action="/owner/answer">
 <input type="hidden" name="id" value="${esc(a.id)}">
 ${options}
@@ -234,7 +240,8 @@ function decidedRow(a: ApprovalView): string {
     a.status === "answered"
       ? `answered${a.decision ? `: ${esc(a.decision)}` : ""}`
       : a.status;
-  return `<tr><td>${esc(a.agent_label)}</td><td>${esc(a.kind)}</td><td>${esc(a.prompt)}</td><td>${esc(what)}${a.note ? ` — ${esc(a.note)}` : ""}</td><td>${esc(a.decided_at ?? "")}</td></tr>`;
+  const auto = a.auto_approved ? ` <span class="badge">auto-approved by rule</span>` : "";
+  return `<tr><td>${esc(a.agent_label)}</td><td>${esc(a.kind)}</td><td>${esc(plainLead(a.agent_label, a.kind, a.prompt))}${auto}</td><td>${esc(what)}${a.note ? ` — ${esc(a.note)}` : ""}</td><td>${a.decided_at ? timeTag(a.decided_at) : ""}</td></tr>`;
 }
 
 function phase5Section(rules: ApprovalRuleView[], caps: AgentCapView[]): string {
@@ -352,6 +359,7 @@ button.approve{background:#16a34a;color:#fff;border-color:#16a34a}
 button.deny{background:#dc2626;color:#fff;border-color:#dc2626}
 .opt{display:block;padding:.3rem 0}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding:.35rem .5rem;text-align:left;font-size:.9rem}
+${SHARED_CSS}
 </style></head><body>
 <h1>Relay — approvals (${pending.length} pending)</h1>
 <p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a></p>
@@ -365,6 +373,7 @@ ${pending.map(pendingCard).join("") || "<p>Nothing pending. 🎉</p>"}
 if ("serviceWorker" in navigator) { navigator.serviceWorker.register("/owner/sw.js", { scope: "/owner/" }).catch(() => {}); }
 </script>
 ${pushScript}
+${TIME_AND_REFRESH_SCRIPT}
 </body></html>`;
 }
 

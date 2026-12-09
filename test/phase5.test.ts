@@ -8,6 +8,7 @@ import type { Pool } from "pg";
 
 import { buildApp } from "../src/server.js";
 import type { RelayConfig } from "../src/config.js";
+import { relativeTime } from "../src/ui.js";
 
 /**
  * Phase 5 end-to-end proof (wishlist tranche 1), against the real server
@@ -528,6 +529,104 @@ describe("budget & usage caps (wishlist #8)", () => {
       await ownerForm("/owner/caps", { agent_id: "duet", daily_task_cap: "", daily_usage_cap: "" });
     } finally {
       await duet.close();
+    }
+  });
+});
+
+describe("friendlier owner pages (W-2)", () => {
+  it("relativeTime formats plain relative times", () => {
+    const now = new Date();
+    expect(relativeTime(now.toISOString(), now)).toBe("just now");
+    expect(relativeTime(new Date(now.getTime() - 10 * 60_000).toISOString(), now)).toBe("10 min ago");
+    expect(relativeTime(new Date(now.getTime() - 3 * 3_600_000).toISOString(), now)).toBe("3 hr ago");
+    expect(relativeTime(new Date(now.getTime() - 2 * 86_400_000).toISOString(), now)).toBe("2 days ago");
+    expect(relativeTime(new Date(now.getTime() + 5 * 60_000).toISOString(), now)).toBe("in 5 min");
+  });
+
+  it("owner cards lead in plain language, hide the payload behind Show details, badge risks, and use relative times + dark mode + auto-refresh", async () => {
+    const Muse = await mcpClient((await getTokens("Muse")).access_token);
+    try {
+      const asked = await call(Muse, "ask_owner", {
+        kind: "approval",
+        prompt: "Send the payment and delete the draft?",
+        action_payload: "send a payment of $50 to Dana, then delete the draft file",
+      });
+      expect(asked.isError).toBeFalsy();
+      const html = await (await fetch(`${BASE}/owner/`, { headers: OWNER_AUTH })).text();
+      // W-2.1 plain-language lead + payload behind the toggle.
+      expect(html).toContain("Muse wants to: Send the payment and delete the draft?");
+      expect(html).toContain("<summary>Show details</summary>");
+      expect(html).toContain("send a payment of $50 to Dana");
+      expect(html).toContain("sha256");
+      // W-2.3 risk badges: this payload spends, sends and deletes.
+      expect(html).toContain("⚠ spends money");
+      expect(html).toContain("⚠ sends a message");
+      expect(html).toContain("⚠ deletes data");
+      // Buttons stay explicit.
+      expect(html).toContain('value="approved">Approve</button>');
+      expect(html).toContain('value="denied">Deny</button>');
+      // W-2.2 relative times (client script re-renders them locally).
+      expect(html).toContain("data-rel");
+      expect(html).toMatch(/just now|min ago/);
+      expect(html).toContain("toLocaleString");
+      // W-2.4 dark mode follows the device.
+      expect(html).toContain("prefers-color-scheme: dark");
+      // W-2.9 auto-refresh.
+      expect(html).toContain("location.reload()");
+    } finally {
+      await Muse.close();
+    }
+  });
+
+  it("status page has the summary strip, agent cards with dots, the goal tree, readable results and filter chips", async () => {
+    const Muse = await mcpClient((await getTokens("Muse")).access_token);
+    try {
+      // A small delegation chain under one goal.
+      const root = await call(Muse, "create_task", {
+        title: "W2 goal root",
+        instructions: "Coordinate the W-2 demo chain.",
+        goal_id: "w2-goal",
+      });
+      const child = await call(Muse, "create_task", {
+        title: "W2 goal child",
+        instructions: "One level down.",
+        goal_id: "w2-goal",
+        parent_task_id: root.structured!.id as string,
+      });
+      expect(child.isError).toBeFalsy();
+      // A long result for the Show-more treatment.
+      const longId = await completeTask(Muse, "W2 long result task");
+      await pool.query("UPDATE task_results SET summary = $1 WHERE task_id = $2", [
+        `Short version. ${"Detail sentence that makes this result long. ".repeat(6)}`,
+        longId,
+      ]);
+
+      const html = await (await fetch(`${BASE}/spike/status`, { headers: OWNER_AUTH })).text();
+      // W-2.5 summary strip.
+      expect(html).toContain("summary-strip");
+      expect(html).toContain("agents online");
+      expect(html).toContain("tasks running");
+      expect(html).toContain("waiting on you");
+      expect(html).toContain("boss lease holder");
+      // W-2.6 agent cards with a status dot and a friendly name.
+      expect(html).toContain("agent-card");
+      expect(html).toContain('class="dot ');
+      expect(html).toContain("<strong>Muse</strong>");
+      // W-2.7 goal view: the chain grouped under its goal as a tree.
+      expect(html).toContain("Goal: w2-goal");
+      expect(html).toContain("goal-tree");
+      expect(html).toContain("W2 goal root");
+      expect(html).toContain("W2 goal child");
+      // W-2.8 readable results + filter chips.
+      expect(html).toContain("Show more");
+      expect(html).toContain('data-filter="claimed"');
+      expect(html).toContain('data-filter="done"');
+      // W-2.2/W-2.4/W-2.9 apply here too.
+      expect(html).toContain("data-rel");
+      expect(html).toContain("prefers-color-scheme: dark");
+      expect(html).toContain("location.reload()");
+    } finally {
+      await Muse.close();
     }
   });
 });
