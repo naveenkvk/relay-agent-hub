@@ -250,6 +250,37 @@ export const SENSITIVE_CATEGORIES = ["travel", "location", "routine", "people"] 
 /** people/ facts are name + relationship + context only (W-1.8): the lint cap. */
 export const PEOPLE_BODY_MAX_CHARS = 2000;
 
+const PEOPLE_EMAIL_RE = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/;
+const PEOPLE_PHONE_RE = /(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/;
+const PEOPLE_ADDRESS_RE =
+  /\b\d{1,6}\s+(?:[A-Za-z0-9.'-]+\s+){0,3}(?:street|st|road|rd|avenue|ave|boulevard|blvd|drive|dr|lane|ln|court|ct|way|place|pl)\b/i;
+
+/**
+ * The people/ lint (W-1.8): people facts are limited to name, relationship
+ * and context regardless of what an agent proposes, so contact details and
+ * addresses never enter the KB through a people/ document. Heuristic by
+ * design — the curator's review is the backstop — and every rejection
+ * names the rule it tripped.
+ */
+function lintPeopleBody(body: string): void {
+  const rule = "people/ facts are limited to name, relationship and context (W-1.8)";
+  if (body.length > PEOPLE_BODY_MAX_CHARS) {
+    throw new HubError(
+      "kb_invalid_request",
+      `${rule}: the body is ${body.length} characters, over the ${PEOPLE_BODY_MAX_CHARS}-character cap`,
+    );
+  }
+  if (PEOPLE_EMAIL_RE.test(body)) {
+    throw new HubError("kb_invalid_request", `${rule}: the body contains an email address`);
+  }
+  if (PEOPLE_PHONE_RE.test(body)) {
+    throw new HubError("kb_invalid_request", `${rule}: the body contains a phone number`);
+  }
+  if (PEOPLE_ADDRESS_RE.test(body)) {
+    throw new HubError("kb_invalid_request", `${rule}: the body contains a street address`);
+  }
+}
+
 /**
  * The W-1 knobs the owner sets on the owner page. Stored as one JSON row
  * in relay_settings (key "trust"); anything absent falls back to these
@@ -835,6 +866,7 @@ export class Hub {
       parentTaskId?: string;
       goalId?: string;
       planApprovalId?: string;
+      kbRefs?: string[];
     },
   ): Promise<TaskView> {
     // Delegation chain (TK-4, TK-10): hop_count is server-computed from
@@ -879,7 +911,9 @@ export class Hub {
       hopCount,
       replayOf: null,
       replayedAs: null,
-      kbRefs: null,
+      // Need-to-know context (Phase 6, W-1.6): attached KB paths, resolved
+      // against the claimer's visibility at claim time — never at create.
+      kbRefs: args.kbRefs && args.kbRefs.length > 0 ? cleanStringList(args.kbRefs) : null,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -938,7 +972,7 @@ export class Hub {
     );
   }
 
-  async claimTask(agent: AgentIdentity, taskId: string): Promise<TaskView> {
+  async claimTask(agent: AgentIdentity, taskId: string): Promise<ClaimTaskView> {
     await this.releaseExpiredLeases();
     const task = await this.getTask(taskId);
     if (!task) throw new HubError("task_not_found", `no such task: ${taskId}`);
@@ -957,7 +991,7 @@ export class Hub {
         .update(s.tasks)
         .set({ leaseExpiresAt, updatedAt: new Date() })
         .where(eq(s.tasks.id, taskId));
-      return toView({ ...task, leaseExpiresAt });
+      return this.withKbContext(agent, { ...task, leaseExpiresAt });
     }
     if (task.assigneeAgentId !== null && task.assigneeAgentId !== agent.agentId) {
       throw new HubError("task_assigned_to_other", `task ${taskId} is assigned to ${task.assigneeAgentId}`);
@@ -970,7 +1004,36 @@ export class Hub {
     if (updated.length === 0) {
       throw new HubError("task_claimed_by_other", `task ${taskId} was just claimed by another agent`);
     }
-    return toView(updated[0]);
+    return this.withKbContext(agent, updated[0]);
+  }
+
+  /**
+   * Resolve a claimed task's KB references for its claimer (Phase 6,
+   * W-1.6): the bodies of the refs the claimer may see are embedded as
+   * kb_context (and recorded as serves); every other ref — restricted or
+   * nonexistent — is named in kb_refs_withheld, never embedded, so the
+   * boss learns the routing failed instead of the assignee silently
+   * working without context.
+   */
+  private async withKbContext(agent: AgentIdentity, task: TaskRow): Promise<ClaimTaskView> {
+    const view = toView(task);
+    const refs = task.kbRefs ?? [];
+    if (refs.length === 0) return { ...view, kb_context: [], kb_refs_withheld: [] };
+    const viewer = await this.viewerContext(agent.agentId);
+    const context: KbContextEntry[] = [];
+    const withheld: string[] = [];
+    const serves: { docId: string; path: string; categories: string[] }[] = [];
+    for (const ref of refs) {
+      const doc = await this.getKbDocByPath(ref);
+      if (doc && this.docVisibleTo(viewer, doc)) {
+        context.push({ path: doc.path, title: doc.title, body: doc.body, version: doc.version });
+        serves.push({ docId: doc.id, path: doc.path, categories: doc.categories });
+      } else {
+        withheld.push(ref);
+      }
+    }
+    if (serves.length > 0) await this.noteKbServes(agent, serves, "task_ref");
+    return { ...view, kb_context: context, kb_refs_withheld: withheld };
   }
 
   async postResult(
@@ -1422,7 +1485,8 @@ export class Hub {
 
   /**
    * Clone a done task as a new open task. Title and instructions (the
-   * original context) carry over verbatim; parent/goal linkage resets —
+   * original context) carry over verbatim, and so do its KB references
+   * (Phase 6, W-1.6); parent/goal linkage resets —
    * parent_task_id is cleared, hop_count restarts at 0, and goal_id is
    * cleared too (a replay is a fresh run, not a fan-out, so the plan gate
    * does not apply). The clone records replay_of; the original records
@@ -1457,7 +1521,9 @@ export class Hub {
       hopCount: 0,
       replayOf: original.id,
       replayedAs: null,
-      kbRefs: null,
+      // A replay reruns the original context (Phase 6): its KB references
+      // carry over and re-resolve against the new claimer's visibility.
+      kbRefs: original.kbRefs,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -1958,10 +2024,22 @@ export class Hub {
   }
 
   /** Propose a create or update (KB-2). Nothing lands in the KB until the
-   *  curator applies the proposal. */
+   *  curator applies the proposal. Trust fields (Phase 6, W-1.2/W-1.5)
+   *  state what the document will carry once applied; sensitivity
+   *  defaults to the proposer's own tier. */
   async kbPropose(
     agent: AgentIdentity,
-    args: { kind: KbProposalKind; path: string; title: string; body: string; baseVersion?: number },
+    args: {
+      kind: KbProposalKind;
+      path: string;
+      title: string;
+      body: string;
+      baseVersion?: number;
+      sensitivityTier?: number;
+      allowedAgents?: string[];
+      compartment?: string;
+      categories?: string[];
+    },
   ): Promise<KbProposalView> {
     const path = args.path.trim();
     if (!KB_PATH_RE.test(path)) {
@@ -1970,6 +2048,31 @@ export class Hub {
         `invalid KB path "${args.path}": expected namespace/name, e.g. topics/cooking`,
       );
     }
+    // Trust fields are validated here, so a bad value fails the proposal
+    // outright instead of landing silently.
+    let sensitivityTier = await this.agentTrustTier(agent.agentId);
+    if (args.sensitivityTier !== undefined) {
+      if (!isTrustTier(args.sensitivityTier)) {
+        throw new HubError(
+          "kb_invalid_request",
+          `sensitivity_tier must be one of ${TRUST_TIERS.join(", ")} (1 = most restricted)`,
+        );
+      }
+      sensitivityTier = args.sensitivityTier;
+    }
+    let compartment: string = "personal";
+    if (args.compartment !== undefined) {
+      if (!isCompartment(args.compartment)) {
+        throw new HubError(
+          "kb_invalid_request",
+          `compartment must be one of ${KB_COMPARTMENTS.join(", ")}`,
+        );
+      }
+      compartment = args.compartment;
+    }
+    const allowedAgents = cleanStringList(args.allowedAgents);
+    const categories = cleanStringList(args.categories);
+    if (path.startsWith("people/")) lintPeopleBody(args.body);
     const existing = await this.getKbDocByPath(path);
     if (args.kind === "create") {
       if (existing) {
@@ -2001,13 +2104,12 @@ export class Hub {
       title: args.title,
       body: args.body,
       baseVersion: args.baseVersion ?? null,
-      // Trust defaults (Phase 6, W-1 decision 2): a new fact defaults to
-      // its proposer's tier, in the personal compartment, with no named
-      // exceptions and no categories. Explicit fields land in Slice C.
-      sensitivityTier: await this.agentTrustTier(agent.agentId),
-      allowedAgents: [],
-      compartment: "personal",
-      categories: [],
+      // Trust fields (Phase 6, W-1): validated above; the sensitivity
+      // default is the proposer's tier (decision 2).
+      sensitivityTier,
+      allowedAgents,
+      compartment,
+      categories,
       status: "pending",
       decidedByAgentId: null,
       decisionNote: null,

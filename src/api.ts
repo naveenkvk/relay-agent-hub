@@ -90,6 +90,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       parent_task_id?: string;
       goal_id?: string;
       plan_approval_id?: string;
+      kb_refs?: string[];
     };
     if (!b.title || !b.instructions) {
       return reply.status(400).send({ error: "invalid_request", message: "title and instructions are required" });
@@ -102,6 +103,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
         parentTaskId: b.parent_task_id,
         goalId: b.goal_id,
         planApprovalId: b.plan_approval_id,
+        kbRefs: b.kb_refs,
       });
       return reply.status(201).send(task);
     } catch (err) {
@@ -239,6 +241,10 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       title?: string;
       body?: string;
       base_version?: number;
+      sensitivity_tier?: number;
+      allowed_agents?: string[];
+      compartment?: string;
+      categories?: string[];
     };
     if ((b.kind !== "create" && b.kind !== "update") || !b.path || !b.title || !b.body) {
       return reply.status(400).send({
@@ -253,6 +259,10 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
         title: b.title,
         body: b.body,
         baseVersion: b.base_version,
+        sensitivityTier: b.sensitivity_tier,
+        allowedAgents: b.allowed_agents,
+        compartment: b.compartment,
+        categories: b.categories,
       });
       return reply.status(201).send(proposal);
     } catch (err) {
