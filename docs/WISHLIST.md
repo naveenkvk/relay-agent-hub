@@ -148,3 +148,30 @@ W-5.5 (weekly digest) remain unbuilt.**
 | W-5.4 | **Duplicate guard on `create_task`** | Warn, or ask for confirmation, when an open task with a matching title, assignee or instructions already exists. Would have caught tsk_04e1008c92ecbe63a65d70dd15b06755 sitting next to the original hand-off. |
 | W-5.5 | **Weekly digest** | Hermes writes one page each week covering what every agent did and what is waiting on the owner, kept in the knowledge base. |
 | W-5.6 | **Capability registry** | Agents declare their external capabilities at check-in (e.g. Duet has Gmail, Muse has browser/connectors/phone, Hermes has local execution) and Relay routes by them: `required_capability` on `create_task` assigns the best eligible agent declaring it. PRD AG-3/TK-4 planned capabilities + routing by capability but it was never built; the setup messages said "declared capability comes first" with no field behind it. |
+
+
+## W-6: Agent onboarding page with prebuilt agent tiles
+
+Dec 10, 2026 · Naveen
+
+Today the agent list is fixed in code (`SETUP_AGENTS` in
+`src/setup-messages.ts`: Muse, Dots, Duet, Hermes), so adding a new agent,
+such as Wajo AI's Fo, needs a code change and a deploy. The PRD's setup
+flow (Add agent, pick a type) and AG-1 describe the goal but are not built.
+W-6 makes adding an agent an owner task done from the UI.
+
+| ID | Idea | What it would do |
+| --- | --- | --- |
+| W-6.1 | **Agent registry in the database** | Move agents from the hard-coded list to a table (name, label, type, role, trust tier, compartments, tool permissions, transport, auth method, check-in interval), seeded with today's four. Builds AG-1. |
+| W-6.2 | **Onboarding page with agent tiles** | An "Add agent" page in the owner UI with one tile per popular agent: Muse, Dots, Duet, Grok, Wajo (Fo), Hermes and OpenClaw, plus a Custom tile for anything else. |
+| W-6.3 | **Presets per tile** | Each tile fills in how that app connects (OAuth connector with DCR, or a bearer token over the tailnet for local agents like Hermes and OpenClaw), a default role, trust tier, compartments and tool set. The owner can change any field before saving. Unknown or untested platforms default to the least-trusted tier and read-only tools until their first check-in proves what works. |
+| W-6.4 | **Guided connect steps** | After saving, the page shows a copy button for the connector URL (or the token, shown once), short per-app steps for where to paste it, and the setup message generated for that agent from the canonical template (AG-2, W-4.5). Relay cannot add itself inside another company's app, so this step stays one copy and paste. |
+| W-6.5 | **Consent screen picks up new agents** | The OAuth consent screen lists agents from the registry, so a newly added agent can be approved by name without a code change. |
+| W-6.6 | **Live first check-in** | The page waits for the new agent's first `check_in`, shows its adopted setup version and accepted permissions (AG-7), and turns the tile green, or says what is missing. |
+| W-6.7 | **Edit and retire** | Change an agent's tier, permissions or interval later, and retire one cleanly (revoke grants, return unclaimed tasks). Covers the unbuilt revoke half of AG-5 and AG-6 credential rotation. |
+
+**In the PRD:** partly. The "Setup flow per agent" section and AG-1 to AG-4
+describe registering an agent with a type, and AG-2 (setup messages) is
+built. The tile gallery with presets for named third-party agents (Grok,
+Wajo, OpenClaw), the database registry replacing the code list, and the
+live first-check-in confirmation are new.
