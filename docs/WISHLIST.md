@@ -128,3 +128,20 @@ unbuilt.
 real features, but big new surfaces, and Relay's agents already
 coordinate through the knowledge base and task list. Per-agent knowledge
 backups matter less too, since Relay's knowledge base is already central.
+
+## W-5: Delegation feedback, setup by fetch and a weekly digest
+
+Dec 10, 2026 · Naveen
+
+Gaps found while running Relay day to day: a Claude to Muse hand-off
+(tsk_9143a6c5adcca49c18987878505a3b55) left the sending agent unable to
+see what happened to it, a nudge task was created next to the original,
+and the owner pasted six setup messages in two days (0.3.0 to 0.8.0).
+
+| ID | Idea | What it would do |
+| --- | --- | --- |
+| W-5.1 | **Task status reads** | A read-only `get_task` and a "list my delegated tasks" call, so an agent that created a task for another can see whether it was claimed, is in progress or done. Today only the claimer and the owner can see that. |
+| W-5.2 | **Results back to the sender** | When a task gets a result, the agent that created it hears about it, in its next check-in or by a wake (W-4.2). Complements the W-4.4 Results inbox, which is for the owner. |
+| W-5.3 | **Setup by fetch** | A tool that serves the current setup message for the calling agent plus a diff from the version it has adopted, so the agent asks the owner once to adopt it instead of the owner pasting each upgrade. Builds on W-4.5, which tracks adopted versions and renders the text in the owner UI. |
+| W-5.4 | **Duplicate guard on `create_task`** | Warn, or ask for confirmation, when an open task with a matching title, assignee or instructions already exists. Would have caught tsk_04e1008c92ecbe63a65d70dd15b06755 sitting next to the original hand-off. |
+| W-5.5 | **Weekly digest** | Hermes writes one page each week covering what every agent did and what is waiting on the owner, kept in the knowledge base. |
