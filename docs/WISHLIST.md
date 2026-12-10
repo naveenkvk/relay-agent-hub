@@ -97,3 +97,31 @@ endpoints. Four fixes, in order:
 | W-3.2 | **Strong, separate secrets** | New 32+ character random `OWNER_PASSWORD`, plus separate random `OWNER_SESSION_SECRET`, `POSTGRES_PASSWORD` and `HERMES_TOKEN`. Owner step — see [W-3](W3-SECURITY.md#owner-steps-w-32). |
 | W-3.3 | **Stop password guessing** | `@fastify/rate-limit` on `/authorize/consent`, `/owner` and `/spike` (5 tries per 15 minutes per IP), a global lockout after 20 failures an hour that only the owner can clear, constant-time compares everywhere, every failed try logged to the audit timeline. |
 | W-3.4 | **Funnel on/off switch** | `deploy/funnel.sh on` / `off` / `status`, so Funnel is off when no cloud agent needs it. |
+
+## W-4: Owner control, wake-ups and results
+
+Dec 10, 2026 · Naveen
+
+A commercial agent hub for the same
+agents Relay coordinates (Muse, Claude Duet, ChatGPT dots). A review on
+Dec 10, 2026 found Relay already covers most of its headline features —
+agent status screen (W-2.5/W-2.6), one approval queue with push, the
+Library with per-document visibility (Phase 3 + W-1 tiers), boss
+hand-offs, usage caps, and backups. These are the gaps, in the order
+worth picking up. None are scheduled yet.
+
+| ID | Idea | What it would do |
+| --- | --- | --- |
+| W-4.1 | **Pause-all / pause-one kill switch** | Owner pauses any agent, or all of them, from `/owner/` or the phone; Relay flags an agent that keeps claiming or completing work while paused. Relay already has a `paused` field and budget pauses, but no owner pause control and no violation flag. |
+| W-4.2 | **Wake-ups and "Tell it now"** | Agents that support a wake subscription (a ChatGPT dot, for example) are woken within seconds when work arrives, instead of waiting for their next check-in; for agents that cannot be woken, the status page offers a copy-ready message to paste into the agent's own chat so it checks in straight away. Relay's wake registry (Phase 4) only records cadences — nothing wakes an agent. |
+| W-4.3 | **Secret scanner on inbound content** | Anything an agent sends that looks like a password, key or card number is kept out (rejected or redacted) and the owner is told it happened. Applies to `kb_propose`, `post_result`, `ask_owner` and `create_task`; extends the `people/` lint from W-1.8 and the W-3 hardening. |
+| W-4.4 | **Results inbox with one-click second-agent check** | Finished work lands on one Results page; one click assigns another agent to check it, with the verdict linked back to the original result. This is wishlist #7 (second opinions) with a UI on it — Relay results are currently buried in the task list. |
+| W-4.5 | **Setup and permission acknowledgement tracking** | Each agent reports at check-in which setup-message protocol version it has adopted and which permissions it accepted or declined; the status page shows stale setups per agent. A setup-message generator in the owner UI renders the current protocol's setup text per agent identity. Would have caught the Dots/Duet identity mismatch and every stale setup message automatically. |
+| W-4.6 | **Usage-remaining display and low-usage alert** | The status page shows how much usage each agent reports left and when it resets, and the owner is alerted before an agent runs out. Agents already report `usage.remaining_pct` at check-in (ST-3) and Relay stores it; nothing displays it or warns. Distinct from the Phase 5 budget caps, which are owner-set counts. |
+| W-4.7 | **Hand-off approval mode** | Per agent or per goal, the owner chooses whether boss delegations pass straight through or wait for owner approval first. Relay's plan gate only kicks in after a goal already has several open tasks. |
+| W-4.8 | **One-click owner export** | The owner downloads everything Relay holds — tasks, knowledge base, approvals, audit log — from the owner page. Relay's backups (Phase 4) are server-side only; there is no owner-facing export. |
+
+**Not worth copying:** a shared calendar and shared inbox are
+real features, but big new surfaces, and Relay's agents already
+coordinate through the knowledge base and task list. Per-agent knowledge
+backups matter less too, since Relay's knowledge base is already central.
