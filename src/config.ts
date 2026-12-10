@@ -3,6 +3,30 @@ export interface RelayConfig {
   publicUrl: string;
   /** Local listen port. */
   port: number;
+  /**
+   * Local listen port for the owner pages (/owner, /spike). W-3.1: the
+   * owner pages live on their own port (default 8443) so Tailscale Serve
+   * can mount them tailnet-only while Funnel serves only the public paths
+   * on the main port. Localhost-only in docker-compose; never funneled.
+   */
+  ownerPort: number;
+  /**
+   * Owner's Tailscale login (OWNER_TAILSCALE_LOGIN, e.g. "naveen@github").
+   * W-3.1: when set, owner pages additionally require the
+   * Tailscale-User-Login header Serve adds to equal this value — a request
+   * that did not arrive over the tailnet as the owner is refused, even
+   * with the right password. Unset keeps password/session auth only
+   * (dev machines and tests).
+   */
+  ownerTailscaleLogin?: string;
+  /**
+   * Owner-surface rate limits (W-3.3). Max password attempts per IP per
+   * window on /authorize/consent, /owner and /spike (defaults 5 / 15 min).
+   */
+  rateLimitMaxAttempts?: number;
+  rateLimitWindowMinutes?: number;
+  /** Failed owner logins per hour that trip the global lockout (default 20). */
+  rateLimitLockoutThreshold?: number;
   /** Owner password for the consent screen and status page. */
   ownerPassword: string;
   /** Postgres connection string (DATABASE_URL). Required unless a pool is injected. */
@@ -73,6 +97,7 @@ function parseWakeConfig(raw: string | undefined): RelayConfig["wakeConfig"] {
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig {
   const port = Number(env.PORT ?? 3000);
+  const ownerPort = Number(env.OWNER_PORT ?? 8443);
   const publicUrl = (env.PUBLIC_URL ?? `http://localhost:${port}`).replace(/\/+$/, "");
   const ownerPassword = env.OWNER_PASSWORD ?? "";
   if (!ownerPassword) {
@@ -84,9 +109,22 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig
   const bossLeaseMinutes = Number(env.BOSS_LEASE_MINUTES ?? 10);
   const maxHops = Number(env.MAX_HOPS ?? 4);
   const planGateThreshold = Number(env.PLAN_GATE_THRESHOLD ?? 3);
+  const rateLimitMaxAttempts = Number(env.RATE_LIMIT_MAX_ATTEMPTS ?? 5);
+  const rateLimitWindowMinutes = Number(env.RATE_LIMIT_WINDOW_MINUTES ?? 15);
+  const rateLimitLockoutThreshold = Number(env.RATE_LIMIT_LOCKOUT_THRESHOLD ?? 20);
   return {
     publicUrl,
     port,
+    ownerPort: Number.isFinite(ownerPort) && ownerPort > 0 ? Math.floor(ownerPort) : 8443,
+    ownerTailscaleLogin: env.OWNER_TAILSCALE_LOGIN || undefined,
+    rateLimitMaxAttempts:
+      Number.isFinite(rateLimitMaxAttempts) && rateLimitMaxAttempts > 0 ? Math.floor(rateLimitMaxAttempts) : 5,
+    rateLimitWindowMinutes:
+      Number.isFinite(rateLimitWindowMinutes) && rateLimitWindowMinutes > 0 ? Math.floor(rateLimitWindowMinutes) : 15,
+    rateLimitLockoutThreshold:
+      Number.isFinite(rateLimitLockoutThreshold) && rateLimitLockoutThreshold > 0
+        ? Math.floor(rateLimitLockoutThreshold)
+        : 20,
     ownerPassword,
     databaseUrl: env.DATABASE_URL || undefined,
     hermesToken: env.HERMES_TOKEN || undefined,

@@ -28,12 +28,19 @@ import type { PushSendFn } from "../src/push.js";
 const PORT = 34577;
 const HOOK_PORT = 34578;
 const BASE = `http://127.0.0.1:${PORT}`;
+const OWNER_PORT = PORT + 200;
+const OWNER_BASE = `http://127.0.0.1:${OWNER_PORT}`;
 const REDIRECT = "http://127.0.0.1:9999/callback";
 const HERMES_TOKEN = "test-hermes-token";
 const VAPID = generateVAPIDKeys();
 const cfg: RelayConfig = {
   publicUrl: BASE,
   port: PORT,
+  ownerPort: OWNER_PORT,
+  // W-3 attempt/lockout limits are exercised in test/w3-security.test.ts;
+  // this suite makes many legitimate owner calls from one IP.
+  rateLimitMaxAttempts: 1000,
+  rateLimitLockoutThreshold: 1000,
   ownerPassword: "test-owner-password",
   hermesToken: HERMES_TOKEN,
   webhookUrl: `http://127.0.0.1:${HOOK_PORT}/hook`,
@@ -49,6 +56,7 @@ const OWNER_AUTH = {
 };
 
 let app: FastifyInstance;
+let ownerApp: FastifyInstance;
 let pool: Pool;
 let clientId: string;
 let hookServer: Server;
@@ -153,7 +161,7 @@ async function waitFor(pred: () => boolean | Promise<boolean>, what: string, ms 
 }
 
 async function ownerDecide(id: string, decision: "approved" | "denied", note?: string): Promise<void> {
-  const res = await fetch(`${BASE}/owner/decide`, {
+  const res = await fetch(`${OWNER_BASE}/owner/decide`, {
     method: "POST",
     headers: { ...OWNER_AUTH, "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ id, decision, ...(note ? { note } : {}) }),
@@ -190,8 +198,9 @@ beforeAll(async () => {
   url.pathname = "/relay_test_phase2";
   pool = new PgPool({ connectionString: url.toString() });
   await pool.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-  ({ app } = await buildApp(cfg, { pool, pushSender: fakeSender }));
+  ({ app, ownerApp } = await buildApp(cfg, { pool, pushSender: fakeSender }));
   await app.listen({ port: PORT, host: "127.0.0.1" });
+  await ownerApp.listen({ port: OWNER_PORT, host: "127.0.0.1" });
 
   const res = await fetch(`${BASE}/register`, {
     method: "POST",
@@ -209,6 +218,7 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(async () => {
+  await ownerApp.close();
   await app.close();
   hookServer.close();
 });
@@ -248,13 +258,13 @@ describe("ask_owner over MCP", () => {
       expect(approval.action_payload).toBe(payload);
 
       // The owner page is behind the owner password and shows the exact payload.
-      const anon = await fetch(`${BASE}/owner`);
+      const anon = await fetch(`${OWNER_BASE}/owner`);
       expect(anon.status).toBe(401);
-      const wrong = await fetch(`${BASE}/owner`, {
+      const wrong = await fetch(`${OWNER_BASE}/owner`, {
         headers: { Authorization: `Basic ${Buffer.from("owner:nope").toString("base64")}` },
       });
       expect(wrong.status).toBe(401);
-      const page = await fetch(`${BASE}/owner`, { headers: OWNER_AUTH });
+      const page = await fetch(`${OWNER_BASE}/owner`, { headers: OWNER_AUTH });
       expect(page.status).toBe(200);
       const html = await page.text();
       expect(html).toContain("Send the launch email?");
@@ -262,7 +272,7 @@ describe("ask_owner over MCP", () => {
       expect(html).toContain("sha256");
 
       // Status page shows the pending item too.
-      const status = await fetch(`${BASE}/spike/status`, { headers: OWNER_AUTH });
+      const status = await fetch(`${OWNER_BASE}/spike/status`, { headers: OWNER_AUTH });
       expect(await status.text()).toContain("Send the launch email?");
 
       await ownerDecide(id, "approved", "Ship it");
@@ -316,13 +326,13 @@ describe("ask_owner over MCP", () => {
       const id = asked.structured!.id as string;
       expect(asked.structured!.status).toBe("pending");
 
-      const page = await fetch(`${BASE}/owner`, { headers: OWNER_AUTH });
+      const page = await fetch(`${OWNER_BASE}/owner`, { headers: OWNER_AUTH });
       const html = await page.text();
       expect(html).toContain("Which color for the banner?");
       expect(html).toContain("Red");
       expect(html).toContain("Blue (default)");
 
-      const res = await fetch(`${BASE}/owner/answer`, {
+      const res = await fetch(`${OWNER_BASE}/owner/answer`, {
         method: "POST",
         headers: { ...OWNER_AUTH, "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ id, choice: "Red", note: "matches the logo" }),
@@ -455,10 +465,10 @@ describe("Hermes REST approvals", () => {
 
 describe("owner PWA surface", () => {
   it("serves manifest, service worker and icons behind owner auth", async () => {
-    const anonManifest = await fetch(`${BASE}/owner/manifest.webmanifest`);
+    const anonManifest = await fetch(`${OWNER_BASE}/owner/manifest.webmanifest`);
     expect(anonManifest.status).toBe(401);
 
-    const manifest = await fetch(`${BASE}/owner/manifest.webmanifest`, { headers: OWNER_AUTH });
+    const manifest = await fetch(`${OWNER_BASE}/owner/manifest.webmanifest`, { headers: OWNER_AUTH });
     expect(manifest.status).toBe(200);
     const m = await manifest.json();
     expect(m.short_name).toBe("Relay");
@@ -468,31 +478,31 @@ describe("owner PWA surface", () => {
     expect(m.scope).toBe("/owner/");
     expect(m.icons.map((i: { sizes: string }) => i.sizes)).toContain("512x512");
 
-    const sw = await fetch(`${BASE}/owner/sw.js`, { headers: OWNER_AUTH });
+    const sw = await fetch(`${OWNER_BASE}/owner/sw.js`, { headers: OWNER_AUTH });
     expect(sw.status).toBe(200);
     expect(await sw.text()).toContain('addEventListener("push"');
 
-    const iconRes = await fetch(`${BASE}/owner/icon-192.png`, { headers: OWNER_AUTH });
+    const iconRes = await fetch(`${OWNER_BASE}/owner/icon-192.png`, { headers: OWNER_AUTH });
     expect(iconRes.status).toBe(200);
     expect(iconRes.headers.get("content-type")).toContain("image/png");
     const bytes = Buffer.from(await iconRes.arrayBuffer());
     expect(bytes.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 
-    const key = await fetch(`${BASE}/owner/push/key`, { headers: OWNER_AUTH });
+    const key = await fetch(`${OWNER_BASE}/owner/push/key`, { headers: OWNER_AUTH });
     expect(key.status).toBe(200);
     expect((await key.json()).publicKey).toBe(VAPID.publicKey);
   });
 
   it("canonicalizes /owner to /owner/ so the page is inside the service-worker scope", async () => {
     // Unauthenticated requests still get 401 — never the redirect.
-    const anon = await fetch(`${BASE}/owner`, { redirect: "manual" });
+    const anon = await fetch(`${OWNER_BASE}/owner`, { redirect: "manual" });
     expect(anon.status).toBe(401);
 
-    const redirect = await fetch(`${BASE}/owner`, { headers: OWNER_AUTH, redirect: "manual" });
+    const redirect = await fetch(`${OWNER_BASE}/owner`, { headers: OWNER_AUTH, redirect: "manual" });
     expect(redirect.status).toBe(303);
     expect(redirect.headers.get("location")).toBe("/owner/");
 
-    const page = await fetch(`${BASE}/owner/`, { headers: OWNER_AUTH });
+    const page = await fetch(`${OWNER_BASE}/owner/`, { headers: OWNER_AUTH });
     expect(page.status).toBe(200);
     expect(page.headers.get("content-type")).toContain("text/html");
     const html = await page.text();
@@ -512,14 +522,16 @@ describe("owner session cookie", () => {
 
   it("issues a persistent session cookie on password auth, then accepts the cookie alone", async () => {
     // A Basic-authenticated page load sets the session cookie (90-day default).
-    const page = await fetch(`${BASE}/owner/`, { headers: OWNER_AUTH });
+    const page = await fetch(`${OWNER_BASE}/owner/`, { headers: OWNER_AUTH });
     expect(page.status).toBe(200);
     const setCookie = sessionSetCookie(page);
     expect(setCookie, "Set-Cookie for relay_owner_session").toBeTruthy();
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("Secure");
     expect(setCookie).toContain("SameSite=Lax");
-    expect(setCookie).toContain("Path=/owner");
+    // W-3.1: the session covers both owner pages on the owner port, so its
+    // path is / (it also authenticates /spike/status there).
+    expect(setCookie).toContain("Path=/;");
     expect(setCookie).toContain(`Max-Age=${90 * 86_400}`);
     const value = setCookie!.slice("relay_owner_session=".length, setCookie!.indexOf(";"));
     expect(value.split(".")).toHaveLength(2);
@@ -527,7 +539,7 @@ describe("owner session cookie", () => {
     // The cookie alone (no Authorization header) authenticates — this is
     // what a notification click in the home-screen PWA relies on — and a
     // request with a valid cookie is not re-issued one.
-    const viaCookie = await fetch(`${BASE}/owner/`, {
+    const viaCookie = await fetch(`${OWNER_BASE}/owner/`, {
       headers: { Cookie: `relay_owner_session=${value}` },
     });
     expect(viaCookie.status).toBe(200);
@@ -536,12 +548,12 @@ describe("owner session cookie", () => {
   });
 
   it("rejects a tampered session cookie", async () => {
-    const page = await fetch(`${BASE}/owner/`, { headers: OWNER_AUTH });
+    const page = await fetch(`${OWNER_BASE}/owner/`, { headers: OWNER_AUTH });
     const setCookie = sessionSetCookie(page)!;
     const value = setCookie.slice("relay_owner_session=".length, setCookie.indexOf(";"));
     const [exp, sig] = value.split(".");
     const flipped = (sig[0] === "A" ? "B" : "A") + sig.slice(1);
-    const res = await fetch(`${BASE}/owner/`, {
+    const res = await fetch(`${OWNER_BASE}/owner/`, {
       headers: { Cookie: `relay_owner_session=${exp}.${flipped}` },
     });
     expect(res.status).toBe(401);
@@ -552,7 +564,7 @@ describe("owner session cookie", () => {
     // Correctly signed (with the password-derived key, as the server does)
     // but with an expiry in the past.
     const expired = makeOwnerSessionToken(cfg, Math.floor(Date.now() / 1000) - 3600);
-    const res = await fetch(`${BASE}/owner/`, {
+    const res = await fetch(`${OWNER_BASE}/owner/`, {
       headers: { Cookie: `relay_owner_session=${expired}` },
     });
     expect(res.status).toBe(401);
@@ -562,13 +574,13 @@ describe("owner session cookie", () => {
 describe("web push (fake sender)", () => {
   it("stores subscriptions, delivers on ask, and prunes a 410", async () => {
     const subscribe = (endpoint: string) =>
-      fetch(`${BASE}/owner/push/subscribe`, {
+      fetch(`${OWNER_BASE}/owner/push/subscribe`, {
         method: "POST",
         headers: { ...OWNER_AUTH, "Content-Type": "application/json" },
         body: JSON.stringify({ endpoint, keys: { p256dh: "p", auth: "a" }, device_label: "test" }),
       });
 
-    const anon = await fetch(`${BASE}/owner/push/subscribe`, {
+    const anon = await fetch(`${OWNER_BASE}/owner/push/subscribe`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ endpoint: "https://push.example/anon", keys: { p256dh: "p", auth: "a" } }),
@@ -609,7 +621,7 @@ describe("web push (fake sender)", () => {
       expect(rows[0].endpoint).toBe("https://push.example/good");
 
       // Clean up: answer the question and consume the answer.
-      const res = await fetch(`${BASE}/owner/answer`, {
+      const res = await fetch(`${OWNER_BASE}/owner/answer`, {
         method: "POST",
         headers: { ...OWNER_AUTH, "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ id, note: "cleaned up" }),

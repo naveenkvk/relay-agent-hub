@@ -2,6 +2,8 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { RelayConfig } from "./config.js";
+import type { RelayStore } from "./db/store.js";
+import { AuthGuard, clientIp, safeEqual } from "./auth-guard.js";
 import { Hub, type AgentCapView, type ApprovalRuleView, type ApprovalView } from "./hub.js";
 import type { PushService } from "./push.js";
 
@@ -13,13 +15,18 @@ import type { PushService } from "./push.js";
  * React for the dashboard, but the running codebase renders its owner pages
  * on the server and Phase 2 follows it (deviation noted in PHASE2.md).
  *
- * Deployment note: these routes are tailnet-only, like the status page.
- * deploy/funnel.sh Serve-mounts /owner on the tailnet and does NOT mount
- * it on Funnel, so the approval queue is never on the public surface. Auth
- * is the same OWNER_PASSWORD HTTP Basic check as /spike/status — plus a
- * persistent session cookie (below), because Basic credentials do not
- * survive in the iOS home-screen PWA context and the owner would have to
- * type the password on every open, including notification clicks.
+ * Deployment note (W-3.1): these routes live on their own listener, the
+ * owner port (OWNER_PORT, default 8443) — never on the public port.
+ * deploy/funnel.sh Serve-mounts /owner and /spike on the tailnet from that
+ * port and does NOT mount them on Funnel, so the approval queue is never
+ * on the public surface; the app itself also refuses these routes when
+ * the Tailscale-Funnel-Request header is present, and when
+ * OWNER_TAILSCALE_LOGIN is set it requires the Tailscale-User-Login
+ * header to be the owner. Auth is the same OWNER_PASSWORD HTTP Basic
+ * check as /spike/status — plus a persistent session cookie (below),
+ * because Basic credentials do not survive in the iOS home-screen PWA
+ * context and the owner would have to type the password on every open,
+ * including notification clicks.
  *
  * The page's canonical URL is /owner/ (GET /owner 303-redirects there):
  * the service worker script lives at /owner/sw.js, whose default scope is
@@ -27,7 +34,7 @@ import type { PushService } from "./push.js";
  * controlled and navigator.serviceWorker.ready would never resolve.
  */
 
-import { SHARED_CSS, TIME_AND_REFRESH_SCRIPT, esc, plainLead, riskBadges, timeTag } from "./ui.js";
+import { SHARED_CSS, TIME_AND_REFRESH_SCRIPT, agentDot, esc, plainLead, riskBadges, timeTag } from "./ui.js";
 
 // --- Owner session cookie ---
 //
@@ -84,7 +91,17 @@ function parseCookies(header: string | undefined): Record<string, string> {
 function sessionSetCookieHeader(cfg: RelayConfig, nowUnix: number): string {
   const days = sessionDays(cfg);
   const value = makeOwnerSessionToken(cfg, nowUnix + days * 86_400);
-  return `${OWNER_SESSION_COOKIE}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/owner; Max-Age=${days * 86_400}`;
+  // Path=/ (not /owner): the session authenticates both owner pages on the
+  // owner port, /owner/ and /spike/status, so the status page's 10-second
+  // auto-reload counts as an already-authenticated visit, not a fresh
+  // password attempt, for the W-3.3 rate limit.
+  return `${OWNER_SESSION_COOKIE}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${days * 86_400}`;
+}
+
+/** Whether this request carries a valid owner session cookie (W-3.3 rate-limit allow-list). */
+export function hasValidOwnerSession(cfg: RelayConfig, req: FastifyRequest): boolean {
+  const cookies = parseCookies(req.headers.cookie);
+  return verifyOwnerSessionToken(cfg, cookies[OWNER_SESSION_COOKIE], Math.floor(Date.now() / 1000));
 }
 
 // --- Icons: a white "R" on dark slate, drawn as a tiny PNG at runtime. ---
@@ -283,7 +300,21 @@ function renderPage(
   pushKey: boolean,
   rules: ApprovalRuleView[] = [],
   caps: AgentCapView[] = [],
+  lockout: { locked: boolean; failures: number; threshold: number } = {
+    locked: false,
+    failures: 0,
+    threshold: 20,
+  },
 ): string {
+  // W-3.3: while the global login lockout is active, failed logins answer
+  // 429; the owner clears it from here (a correct password still signs in).
+  const lockoutBanner = lockout.locked
+    ? `<section class="card"><h3>Login lockout active</h3>
+<p>${lockout.failures} failed owner logins in the last hour. New login attempts are refused until you clear it.</p>
+<form method="post" action="/owner/unlock"><p><button type="submit">Clear lockout</button></p></form></section>`
+    : lockout.failures > 0
+      ? `<p class="meta">Failed owner logins in the last hour: ${lockout.failures} (lockout trips at ${lockout.threshold}).</p>`
+      : "";
   const pushSection = pushEnabled
     ? `<section class="card"><h3>Notifications</h3>
 <p id="push-status">Get a push on this device when an agent asks something.</p>
@@ -362,6 +393,7 @@ table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding
 ${SHARED_CSS}
 </style></head><body>
 <h1>Relay — approvals (${pending.length} pending)</h1>
+${lockoutBanner}
 <p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a></p>
 ${pushSection}
 ${phase5Section(rules, caps)}
@@ -377,38 +409,112 @@ ${TIME_AND_REFRESH_SCRIPT}
 </body></html>`;
 }
 
-// --- Routes ---
+// --- Owner-port guard (W-3.1, W-3.3) ---
+//
+// Runs before every route on the owner port: refuse Funnel traffic,
+// require the owner's Tailscale login when configured, then session-cookie
+// or Basic auth with a constant-time password compare. Every failed try
+// is counted toward the global lockout and logged to the audit timeline;
+// while the lockout is active, failures answer 429. A correct password
+// still signs in while locked, so the owner can always reach the Unlock
+// button on /owner/.
 
-export function registerOwner(app: FastifyInstance, cfg: RelayConfig, hub: Hub, push: PushService) {
-  void app.register(async (scope) => {
-    scope.addHook("preHandler", async (req: FastifyRequest, reply: FastifyReply) => {
-      const nowUnix = Math.floor(Date.now() / 1000);
-      const cookies = parseCookies(req.headers.cookie);
-      const viaCookie = verifyOwnerSessionToken(cfg, cookies[OWNER_SESSION_COOKIE], nowUnix);
-      let viaBasic = false;
-      const header = req.headers.authorization;
-      if (header?.startsWith("Basic ")) {
-        const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
-        viaBasic = decoded.slice(decoded.indexOf(":") + 1) === cfg.ownerPassword;
-      }
-      if (!viaCookie && !viaBasic) {
-        await reply
-          .status(401)
-          .header("WWW-Authenticate", 'Basic realm="Relay owner"')
-          .send("owner password required");
-        return;
-      }
-      // Authenticated by password alone: (re)issue the session cookie so
-      // one password entry inside the PWA persists across later opens —
-      // notification clicks land on /owner/ carrying this cookie.
-      if (viaBasic && !viaCookie) {
-        reply.header("Set-Cookie", sessionSetCookieHeader(cfg, nowUnix));
-      }
+async function ownerAuthGuard(
+  cfg: RelayConfig,
+  hub: Hub,
+  authGuard: AuthGuard,
+  req: FastifyRequest,
+  reply: FastifyReply,
+): Promise<void> {
+  // W-3.1: Funnel marks the requests it brings in from the internet with
+  // this header — owner pages are never served to one, even if someone
+  // mounts them on Funnel by mistake.
+  if (req.headers["tailscale-funnel-request"] !== undefined) {
+    await reply.status(403).send("owner pages are not available over Funnel — use the tailnet");
+    return;
+  }
+  // W-3.1: when OWNER_TAILSCALE_LOGIN is set, the request must arrive over
+  // Serve as the owner (tailscaled adds this header; a direct or
+  // password-only request has no such header and is refused).
+  if (cfg.ownerTailscaleLogin) {
+    const loginHeader = req.headers["tailscale-user-login"];
+    const login = Array.isArray(loginHeader) ? (loginHeader[0] ?? "") : (loginHeader ?? "");
+    if (!safeEqual(login, cfg.ownerTailscaleLogin)) {
+      await reply.status(403).send("owner pages require the owner's Tailscale login");
+      return;
+    }
+  }
+  const nowUnix = Math.floor(Date.now() / 1000);
+  const cookies = parseCookies(req.headers.cookie);
+  const viaCookie = verifyOwnerSessionToken(cfg, cookies[OWNER_SESSION_COOKIE], nowUnix);
+  let viaBasic = false;
+  const header = req.headers.authorization;
+  if (header?.startsWith("Basic ")) {
+    const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
+    viaBasic = safeEqual(decoded.slice(decoded.indexOf(":") + 1), cfg.ownerPassword);
+  }
+  if (!viaCookie && !viaBasic) {
+    const tripped = authGuard.recordFailure();
+    await hub.logAuthEvent("auth.failed_login", "owner", {
+      ip: clientIp(req),
+      path: req.url,
+      locked: authGuard.isLocked(),
     });
+    if (tripped) {
+      await hub.logAuthEvent("auth.lockout_activated", "owner", {
+        failures_in_window: authGuard.failuresInWindow(),
+      });
+    }
+    if (authGuard.isLocked()) {
+      await reply
+        .status(429)
+        .send("too many failed owner logins — locked; sign in with the owner password, then clear the lockout");
+      return;
+    }
+    await reply
+      .status(401)
+      .header("WWW-Authenticate", 'Basic realm="Relay owner"')
+      .send("owner password required");
+    return;
+  }
+  // Authenticated by password alone: (re)issue the session cookie so
+  // one password entry inside the PWA persists across later opens —
+  // notification clicks land on /owner/ carrying this cookie.
+  if (viaBasic && !viaCookie) {
+    reply.header("Set-Cookie", sessionSetCookieHeader(cfg, nowUnix));
+  }
+}
 
+/**
+ * Mount the owner pages — /owner/* and /spike/status — on the given app
+ * (the owner-port listener, W-3.1). The guard above covers every route.
+ */
+export function registerOwnerPages(
+  app: FastifyInstance,
+  cfg: RelayConfig,
+  hub: Hub,
+  push: PushService,
+  store: RelayStore,
+  authGuard: AuthGuard,
+) {
+  app.addHook("preHandler", async (req, reply) => {
+    await ownerAuthGuard(cfg, hub, authGuard, req, reply);
+  });
+  registerOwner(app, cfg, hub, push, authGuard);
+  registerStatusPage(app, hub, store);
+}
+
+export function registerOwner(
+  app: FastifyInstance,
+  cfg: RelayConfig,
+  hub: Hub,
+  push: PushService,
+  authGuard: AuthGuard,
+) {
+  void app.register(async (scope) => {
     // The canonical page URL is /owner/ — the service worker's scope.
-    // This redirect lives inside the Basic-auth scope, so an
-    // unauthenticated request still gets a 401, never the redirect.
+    // This redirect lives inside the auth guard, so an unauthenticated
+    // request still gets a 401, never the redirect.
     scope.get("/owner", async (_req, reply) => {
       return reply.status(303).header("Location", "/owner/").send();
     });
@@ -417,9 +523,22 @@ export function registerOwner(app: FastifyInstance, cfg: RelayConfig, hub: Hub, 
       const { pending, decided } = await hub.listApprovals();
       const rules = await hub.listApprovalRules();
       const caps = await hub.listAgentCaps();
-      return reply
-        .type("text/html")
-        .send(renderPage(pending, decided, push.enabled, Boolean(push.publicKey), rules, caps));
+      return reply.type("text/html").send(
+        renderPage(pending, decided, push.enabled, Boolean(push.publicKey), rules, caps, {
+          locked: authGuard.isLocked(),
+          failures: authGuard.failuresInWindow(),
+          threshold: cfg.rateLimitLockoutThreshold ?? 20,
+        }),
+      );
+    });
+
+    // W-3.3: clear the global login lockout. Owner-only — this route sits
+    // behind the owner guard, and a correct password still signs in while
+    // locked, so the owner can always reach it.
+    scope.post("/owner/unlock", async (_req, reply) => {
+      authGuard.clear();
+      await hub.logAuthEvent("auth.lockout_cleared", "owner", {});
+      return reply.status(303).header("Location", "/owner/").send();
     });
 
     // Approval rules (Phase 5, AP-5): owner-only, like everything here.
@@ -534,4 +653,174 @@ export function registerOwner(app: FastifyInstance, cfg: RelayConfig, hub: Hub, 
       return reply.status(303).header("Location", "/owner/").send();
     });
   });
+}
+
+// --- Owner status page (W-3.1: lives on the owner port now, behind the
+// owner-port guard in registerOwnerPages — no password check here).
+
+function registerStatusPage(app: FastifyInstance, hub: Hub, store: RelayStore) {
+  app.get("/spike/status", async (_req, reply) => {
+    const data = await store.statusData();
+    const approvals = await hub.listApprovals();
+    const approvalRows = approvals.pending
+      .map(
+        (a) =>
+          `<tr><td>${esc(a.id)}</td><td>${esc(a.agent_label)}</td><td>${esc(a.kind)}</td><td>${esc(a.prompt)}</td><td>${timeTag(a.created_at)}</td></tr>`,
+      )
+      .join("");
+    const kbProposals = await hub.listPendingKbProposals();
+    const kbProposalRows = kbProposals
+      .map(
+        (p) =>
+          `<tr><td>${esc(p.id)}</td><td>${esc(p.path)}</td><td>${esc(p.kind)}</td><td>${esc(p.agent_id)}</td>` +
+          `<td>${p.requires_owner_approval ? "yes" : "no"}</td><td>${timeTag(p.created_at)}</td></tr>`,
+      )
+      .join("");
+    const agentRows = data.latestCheckins
+      .map(
+        (c) =>
+          `<tr><td>${esc(c.agentLabel)}</td><td>${esc(c.agentId)}</td><td>${esc(c.status)}</td><td>${timeTag(c.at)}</td></tr>`,
+      )
+      .join("");
+    const auditEvents = await hub.listAuditEvents(50);
+    const auditRows = auditEvents
+      .map(
+        (e) =>
+          `<tr><td>${timeTag(e.at)}</td><td>${esc(e.actor_agent_id)}</td><td>${esc(e.action)}</td><td>${esc(e.target)}</td><td>${esc(e.detail ? JSON.stringify(e.detail) : "")}</td></tr>`,
+      )
+      .join("");
+    const rules = await hub.listApprovalRules();
+    const caps = await hub.listAgentCaps();
+    const boss = await hub.bossStatus({ agentId: "owner", agentLabel: "Owner" });
+    const roster = await hub.agentRoster();
+    // W-2.6: agent cards with a status dot and a friendly name.
+    const rosterRows = roster
+      .map((r) => {
+        const dot = agentDot(r.last_check_in_at, r.stale);
+        return (
+          `<div class="agent-card"><span class="dot ${dot.cls}"></span><strong>${esc(r.label)}</strong> ` +
+          `<span class="meta">(${esc(r.agent_id)})</span><br>${esc(dot.word)} · wake: ${esc(r.wake_mode)} · ` +
+          `expected every ${r.expected_cadence_minutes ?? "—"} min<br>Last check-in: ${r.last_check_in_at ? timeTag(r.last_check_in_at) : "never"}</div>`
+        );
+      })
+      .join("");
+    // W-2.5: summary strip counts.
+    const agentsOnline = roster.filter((r) => agentDot(r.last_check_in_at, r.stale).cls === "green").length;
+    const tasksRunning = data.tasks.filter((t) => t.status === "claimed").length;
+    const waitingOnOwner = approvals.pending.length + kbProposals.length;
+    const bossLabel = boss.holder_agent_id
+      ? (roster.find((r) => r.agent_id === boss.holder_agent_id)?.label ?? boss.holder_agent_id)
+      : null;
+    const summaryStrip =
+      `<div class="summary-strip">` +
+      `<div class="stat"><span class="num">${agentsOnline} / ${roster.length}</span>agents online</div>` +
+      `<div class="stat"><span class="num">${tasksRunning}</span>tasks running</div>` +
+      `<div class="stat"><span class="num">${waitingOnOwner}</span>waiting on you</div>` +
+      `<div class="stat"><span class="num">${bossLabel ? esc(bossLabel) : "—"}</span>boss lease holder</div>` +
+      `</div>`;
+    // W-2.7: goal view — tasks grouped under their goal, delegation
+    // chains nested by parent, so a chain reads as one story.
+    type TaskRowT = (typeof data.tasks)[number];
+    const taskLabel = (t: TaskRowT) =>
+      `${esc(t.title)} — ${esc(t.status)}${t.assigneeAgentId ? ` · assigned to ${esc(t.assigneeAgentId)}` : ""}` +
+      `${t.replayOf ? ` (replay of ${esc(t.replayOf)})` : ""}${t.replayedAs ? ` (replayed as ${esc(t.replayedAs)})` : ""}` +
+      ` <span class="meta">${esc(t.id)}</span>`;
+    const renderTree = (tasks: TaskRowT[], parentId: string | null, seen: Set<string>): string => {
+      const kids = tasks.filter((t) => (t.parentTaskId ?? null) === parentId && !seen.has(t.id));
+      if (kids.length === 0) return "";
+      return (
+        `<ul class="goal-tree">` +
+        kids
+          .map((t) => {
+            seen.add(t.id);
+            return `<li class="filterable" data-status="${esc(t.status)}" data-agent="${esc(t.assigneeAgentId ?? t.createdByAgentId)}">${taskLabel(t)}${renderTree(tasks, t.id, seen)}</li>`;
+          })
+          .join("") +
+        `</ul>`
+      );
+    };
+    const goals = new Map<string, TaskRowT[]>();
+    for (const t of data.tasks) {
+      const g = t.goalId ?? "(no goal)";
+      goals.set(g, [...(goals.get(g) ?? []), t]);
+    }
+    const goalView = [...goals.entries()]
+      .map(([goal, tasks]) => {
+        const seen = new Set<string>();
+        let tree = renderTree(tasks, null, seen);
+        // Any task whose parent lives outside this goal group still shows.
+        const orphans = tasks.filter((t) => !seen.has(t.id));
+        if (orphans.length > 0) {
+          tree += `<ul class="goal-tree">${orphans.map((t) => `<li class="filterable" data-status="${esc(t.status)}" data-agent="${esc(t.assigneeAgentId ?? t.createdByAgentId)}">${taskLabel(t)}</li>`).join("")}</ul>`;
+        }
+        return `<h3>Goal: ${esc(goal)}</h3>${tree || "<p>No tasks.</p>"}`;
+      })
+      .join("");
+    // W-2.8: short summaries with Show more for the long ones.
+    const resultRows = data.results
+      .map((r) => {
+        const summary =
+          r.summary.length > 140
+            ? `${esc(r.summary.slice(0, 140))}… <details><summary>Show more</summary>${esc(r.summary)}</details>`
+            : esc(r.summary);
+        return `<tr class="filterable" data-status="done" data-agent="${esc(r.agentId)}"><td>${esc(r.agentLabel)}</td><td>${esc(r.taskId)}${r.taskTitle ? ` (${esc(r.taskTitle)})` : ""}</td><td>${summary}</td><td>${timeTag(r.at)}</td></tr>`;
+      })
+      .join("");
+    const filterChips =
+      `<p>Filter: <button class="chip active" data-filter="all">All</button> ` +
+      ["open", "claimed", "done"].map((st) => `<button class="chip" data-filter="${st}">${st}</button>`).join(" ") +
+      ` <span class="meta">— filters the goal view and results below</span></p>`;
+    const clientRows = data.clients
+      .map((c) => `<tr><td>${esc(c.client_name ?? "")}</td><td>${esc(c.client_id)}</td></tr>`)
+      .join("");
+    const html = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Relay — status</title>
+<style>body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}table{border-collapse:collapse;width:100%;margin-bottom:2rem}td,th{border:1px solid #ccc;padding:.4rem .6rem;text-align:left}.meta{color:#64748b;font-size:.85rem}
+${SHARED_CSS}
+</style>
+</head><body>
+<h1>Relay — status (Phase 5)</h1>
+${summaryStrip}
+${filterChips}
+<h2>Audit timeline (Phase 5)</h2>
+<table><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr>${auditRows || '<tr><td colspan="5">none yet</td></tr>'}</table>
+<h2>Approval rules &amp; budget caps (Phase 5)</h2>
+<p>Approval rules: ${rules.length ? esc(rules.map((r) => `#${r.id} ${r.agent_id}/${r.category}${r.enabled ? "" : " (disabled)"}`).join(", ")) : "none"}<br>
+Budget caps: ${caps.length ? esc(caps.map((c) => `${c.agent_id}: tasks ${c.daily_task_cap ?? "∞"}/day, usage ${c.daily_usage_cap ?? "∞"}/day${c.capped ? " — CAPPED" : ""}`).join(", ")) : "none"}<br>
+Set them on the <a href="/owner/">owner page</a>.</p>
+<h2>Boss lease</h2>
+<p>Holder: <strong>${bossLabel ? esc(bossLabel) : "none (free or expired)"}</strong>${boss.lease_expires_at ? ` — lease expires ${timeTag(boss.lease_expires_at)}` : ""}</p>
+<p>Goal brief: ${boss.goal_brief ? esc(boss.goal_brief) : "<em>none stored</em>"}</p>
+<h2>Agent roster (wake registry)</h2>
+<div>${rosterRows || "none yet"}</div>
+<h2>Pending approvals (${approvals.pending.length})</h2>
+<table><tr><th>ID</th><th>Agent</th><th>Kind</th><th>Prompt</th><th>Asked</th></tr>${approvalRows || '<tr><td colspan="5">none pending</td></tr>'}</table>
+<p>Decide on the <a href="/owner/">owner approvals page</a>.</p>
+<h2>Pending KB proposals (${kbProposals.length})</h2>
+<table><tr><th>ID</th><th>Path</th><th>Kind</th><th>Proposer</th><th>Needs owner approval</th><th>Proposed</th></tr>${kbProposalRows || '<tr><td colspan="6">none pending</td></tr>'}</table>
+<h2>Agents that have checked in</h2>
+<table><tr><th>Label</th><th>Agent ID</th><th>Last status</th><th>Last check-in</th></tr>${agentRows || '<tr><td colspan="4">none yet</td></tr>'}</table>
+<h2>Tasks by goal</h2>
+${goalView || "<p>none yet</p>"}
+<h2>Results posted</h2>
+<table><tr><th>Agent</th><th>Task</th><th>Summary</th><th>At</th></tr>${resultRows || '<tr><td colspan="4">none yet</td></tr>'}</table>
+<h2>Registered OAuth clients</h2>
+<table><tr><th>Client name</th><th>Client ID</th></tr>${clientRows || '<tr><td colspan="2">none yet</td></tr>'}</table>
+<script>
+document.querySelectorAll("[data-filter]").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    document.querySelectorAll("[data-filter]").forEach((c) => c.classList.remove("active"));
+    chip.classList.add("active");
+    const f = chip.getAttribute("data-filter");
+    document.querySelectorAll(".filterable").forEach((el) => {
+      el.style.display = f === "all" || el.getAttribute("data-status") === f ? "" : "none";
+    });
+  });
+});
+</script>
+${TIME_AND_REFRESH_SCRIPT}
+</body></html>`;
+    return reply.type("text/html").send(html);
+  });
+
 }
