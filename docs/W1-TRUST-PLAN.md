@@ -22,8 +22,8 @@ wishlist text.
    the agent is named in the fact's `allowed_agents`. Sensitivity 1 is
    the most restricted. This makes the wishlist example read naturally:
    Hermes (self-hosted) is tier 1, Dots and Duet tier 2, Muse tier 3.
-   **OWNER: confirm the assignments** — hermes 1, chatgpt 2, claude 2,
-   muse 3 — and the direction (lower = more trusted).
+   **Assignments confirmed by Naveen, Dec 9, 2026:** hermes 1,
+   chatgpt 2, claude 2, muse 3; lower number = more trusted.
 2. **Default sensitivity.** A new fact defaults to its proposer's tier:
    it flows to equally or more trusted agents, never down. The proposer
    (or the curator at apply time) may set it lower-trust (wider) or
