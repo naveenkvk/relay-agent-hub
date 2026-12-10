@@ -4,7 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { RelayConfig } from "./config.js";
 import type { RelayStore } from "./db/store.js";
 import { AuthGuard, clientIp, safeEqual } from "./auth-guard.js";
-import { Hub, type AgentCapView, type AgentTrustView, type ApprovalRuleView, type ApprovalView, type TrustSettings } from "./hub.js";
+import { Hub, type AgentCapView, type AgentTrustView, type ApprovalRuleView, type ApprovalView, type TrustDashboard, type TrustSettings } from "./hub.js";
 import type { PushService } from "./push.js";
 
 /**
@@ -318,6 +318,34 @@ function trustSection(agents: AgentTrustView[], settings: TrustSettings): string
 <p><button type="submit">Save trust settings</button></p></form></section>`;
 }
 
+function trustDashboardSection(dash: TrustDashboard): string {
+  // W-1.9: "what this agent can see about you", per agent — plus, per
+  // document, the exposure list: who has already been served its content
+  // and therefore cannot un-see it, whatever the tiers say later.
+  const agentCards = dash.agents
+    .map((a) => {
+      const byTier = a.visible_by_tier.map((v) => `${v.count} at tier ${v.sensitivity_tier}`).join(" · ");
+      return (
+        `<div class="agent-card"><strong>${esc(a.label)}</strong> <span class="meta">(${esc(a.agent_id)})</span><br>` +
+        `trust tier ${a.trust_tier} · compartments: ${esc(a.compartments.join(", "))}<br>` +
+        `can see ${a.visible_count} of ${dash.documents.length} documents (${esc(byTier)})</div>`
+      );
+    })
+    .join("");
+  const docRows = dash.documents
+    .map(
+      (d) =>
+        `<tr><td>${esc(d.path)}</td><td>${d.sensitivity_tier}</td><td>${esc(d.compartment)}</td>` +
+        `<td>${esc(d.categories.join(", ") || "—")}</td><td>${esc(d.allowed_agents.join(", ") || "—")}</td>` +
+        `<td>${esc(d.exposed_to.join(", ") || "nobody yet")}</td></tr>`,
+    )
+    .join("");
+  return `<h2>What each agent can see (W-1.9)</h2>
+<div>${agentCards || "no agents yet"}</div>
+<table><tr><th>Document</th><th>Sensitivity</th><th>Compartment</th><th>Categories</th><th>Allowed agents</th><th>Exposed to</th></tr>${docRows || '<tr><td colspan="6">no documents yet</td></tr>'}</table>
+<p class="meta">"Exposed to" is derived from Relay's audit log of document serves since the Phase 6 upgrade: once a document has been served to an agent, raising its sensitivity later cannot un-share it from that agent.</p>`;
+}
+
 function renderPage(
   pending: ApprovalView[],
   decided: ApprovalView[],
@@ -330,7 +358,7 @@ function renderPage(
     failures: 0,
     threshold: 20,
   },
-  trust: { agents: AgentTrustView[]; settings: TrustSettings } | null = null,
+  trust: { agents: AgentTrustView[]; settings: TrustSettings; dashboard: TrustDashboard } | null = null,
 ): string {
   // W-3.3: while the global login lockout is active, failed logins answer
   // 429; the owner clears it from here (a correct password still signs in).
@@ -423,7 +451,7 @@ ${lockoutBanner}
 <p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a></p>
 ${pushSection}
 ${phase5Section(rules, caps)}
-${trust ? trustSection(trust.agents, trust.settings) : ""}
+${trust ? trustSection(trust.agents, trust.settings) + trustDashboardSection(trust.dashboard) : ""}
 <h2>Waiting on you</h2>
 ${pending.map(pendingCard).join("") || "<p>Nothing pending. 🎉</p>"}
 <h2>Decided</h2>
@@ -552,12 +580,13 @@ export function registerOwner(
       const caps = await hub.listAgentCaps();
       const trustAgents = await hub.listAgentTrust();
       const trustSettings = await hub.getTrustSettings();
+      const trustDashboard = await hub.trustDashboard();
       return reply.type("text/html").send(
         renderPage(pending, decided, push.enabled, Boolean(push.publicKey), rules, caps, {
           locked: authGuard.isLocked(),
           failures: authGuard.failuresInWindow(),
           threshold: cfg.rateLimitLockoutThreshold ?? 20,
-        }, { agents: trustAgents, settings: trustSettings }),
+        }, { agents: trustAgents, settings: trustSettings, dashboard: trustDashboard }),
       );
     });
 

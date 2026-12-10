@@ -1837,6 +1837,135 @@ export class Hub {
         categories: sv.categories,
       });
     }
+    if (serves.some((sv) => sv.categories.some((c) => (SENSITIVE_CATEGORIES as readonly string[]).includes(c)))) {
+      await this.maybeCombinationGuard(agent);
+    }
+  }
+
+  /**
+   * The combination guard (Phase 6, W-1.7): individually innocuous facts
+   * are sensitive together — travel dates plus home location plus
+   * routines say "the house is empty". When an agent below tier 1 has
+   * been served at least `guard_threshold` distinct sensitive-category
+   * documents (travel / location / routine / people) in the last 24
+   * hours, Relay raises one ask_owner notice — at most one per agent per
+   * UTC day — and audit-logs the trigger as kb.guard_triggered. The
+   * owner can raise the threshold or exempt an agent on the owner page.
+   * Deliberately simple: category tags and a count, no content analysis.
+   */
+  private async maybeCombinationGuard(agent: AgentIdentity): Promise<void> {
+    const tier = await this.agentTrustTier(agent.agentId);
+    if (tier <= 1) return;
+    const settings = await this.getTrustSettings();
+    if (settings.guard_exempt_agents.includes(agent.agentId)) return;
+    const since = new Date(Date.now() - 24 * 3_600_000);
+    const events = await this.db
+      .select()
+      .from(s.auditEvents)
+      .where(
+        and(
+          eq(s.auditEvents.actorAgentId, agent.agentId),
+          eq(s.auditEvents.action, "kb.served"),
+          gt(s.auditEvents.at, since),
+        ),
+      );
+    const sensitivePaths = new Set<string>();
+    for (const e of events) {
+      const cats = (e.detail as { categories?: unknown } | null)?.categories;
+      if (
+        Array.isArray(cats) &&
+        cats.some((c) => typeof c === "string" && (SENSITIVE_CATEGORIES as readonly string[]).includes(c))
+      ) {
+        sensitivePaths.add(e.target);
+      }
+    }
+    if (sensitivePaths.size < settings.guard_threshold) return;
+    // Dedupe: at most one notice per agent per UTC day.
+    const [prior] = await this.db
+      .select()
+      .from(s.auditEvents)
+      .where(
+        and(
+          eq(s.auditEvents.actorAgentId, "relay"),
+          eq(s.auditEvents.action, "kb.guard_triggered"),
+          eq(s.auditEvents.target, agent.agentId),
+          gt(s.auditEvents.at, this.utcDayStart()),
+        ),
+      )
+      .limit(1);
+    if (prior) return;
+    const paths = [...sensitivePaths].sort();
+    await this.audit("relay", "kb.guard_triggered", agent.agentId, {
+      sensitive_documents: paths,
+      threshold: settings.guard_threshold,
+      window_hours: 24,
+    });
+    await this.askOwner(
+      { agentId: "relay", agentLabel: "Relay" },
+      {
+        kind: "question",
+        prompt:
+          `Combination guard: ${agent.agentId} has been served ${paths.length} sensitive documents ` +
+          `(travel / location / routine / people) in the last 24 hours: ${paths.join(", ")}. ` +
+          `Individually fine — together they may say more than ${agent.agentId} needs. ` +
+          "Review its trust tier or compartments if this looks wrong.",
+        context:
+          "Raised automatically by Relay's W-1 combination guard; at most one notice per agent per day. " +
+          "No action is required — this notice is the record.",
+      },
+    );
+  }
+
+  /**
+   * The W-1.9 dashboard data: for every known agent, what it can see
+   * (tier, compartments, visible counts by sensitivity), and for every
+   * document, its visibility fields plus the "exposed to" list derived
+   * from the kb.served audit events — no stored state, so the flag can
+   * never disagree with the log. Exposure starts accumulating with the
+   * Phase 6 upgrade: serves before it were not recorded as serves.
+   */
+  async trustDashboard(): Promise<TrustDashboard> {
+    const settings = await this.getTrustSettings();
+    const contexts = await this.allViewerContexts();
+    const agentRows = await this.db.select().from(s.agents);
+    const labels = new Map(agentRows.map((r) => [r.id, r.label]));
+    const docs = await this.db.select().from(s.kbDocuments).orderBy(asc(s.kbDocuments.path));
+    const serveRows = await this.db
+      .select({ target: s.auditEvents.target, actor: s.auditEvents.actorAgentId })
+      .from(s.auditEvents)
+      .where(eq(s.auditEvents.action, "kb.served"));
+    const exposedByPath = new Map<string, Set<string>>();
+    for (const r of serveRows) {
+      const set = exposedByPath.get(r.target) ?? new Set<string>();
+      set.add(r.actor);
+      exposedByPath.set(r.target, set);
+    }
+    return {
+      settings,
+      agents: contexts.map((c) => {
+        const visible = docs.filter((d) => this.docVisibleTo(c, d));
+        return {
+          agent_id: c.agentId,
+          label: labels.get(c.agentId) ?? c.agentId,
+          trust_tier: c.tier,
+          compartments: c.compartments,
+          visible_by_tier: TRUST_TIERS.map((t) => ({
+            sensitivity_tier: t,
+            count: visible.filter((d) => d.sensitivityTier === t).length,
+          })),
+          visible_count: visible.length,
+        };
+      }),
+      documents: docs.map((d) => ({
+        path: d.path,
+        title: d.title,
+        sensitivity_tier: d.sensitivityTier,
+        compartment: d.compartment,
+        categories: d.categories,
+        allowed_agents: d.allowedAgents,
+        exposed_to: [...(exposedByPath.get(d.path) ?? new Set<string>())].sort(),
+      })),
+    };
   }
 
   /**
