@@ -6,7 +6,7 @@ import * as s from "./db/schema.js";
 import { newId, type AgentIdentity } from "./store.js";
 import { scanFields, secretKindLabel } from "./secrets.js";
 
-export const PROTOCOL_VERSION = "0.8.0";
+export const PROTOCOL_VERSION = "0.9.0";
 
 /** KB paths are namespace/name: lowercase segments, at least one slash. */
 const KB_PATH_RE = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-_.]*)+$/;
@@ -37,6 +37,36 @@ export type TaskView = {
   review_of: string | null;
   /** Hand-off approval gate (Phase 7, W-4.7): the gating approval, or null. */
   handoff_approval_id: string | null;
+  created_at: string;
+  /** When the lease holder claimed it (Phase 8, W-5.1); null if never claimed. */
+  claimed_at: string | null;
+  completed_at: string | null;
+}
+
+/**
+ * Task status read (Phase 8, W-5.1): the task view with kb_refs filtered
+ * to the paths the reader may see, plus kb_refs_withheld naming the
+ * attached paths they may not — paths only, never bodies (bodies ride
+ * the claim, W-1.6).
+ */
+export type TaskStatusView = TaskView & {
+  kb_refs_withheld: string[];
+}
+
+/**
+ * A finished delegated task's result, handed back to its creator in a
+ * check-in (Phase 8, W-5.2). Delivered exactly once.
+ */
+export type DelegatedResultView = {
+  task_id: string;
+  title: string;
+  status: TaskStatus;
+  assignee_agent_id: string | null;
+  result_summary: string | null;
+  result_by_agent_id: string | null;
+  goal_id: string | null;
+  parent_task_id: string | null;
+  review_of: string | null;
   created_at: string;
   completed_at: string | null;
 }
@@ -195,6 +225,9 @@ export type BossClaimView = {
   previous_goal_brief: string | null;
 }
 
+/** One declared external capability (Phase 8, W-5.6): snake_case tag + optional one-liner. */
+export type Capability = { name: string; detail?: string };
+
 export type RosterEntry = {
   agent_id: string;
   /** Friendly display name (W-2.6); falls back to the id when unknown. */
@@ -219,6 +252,9 @@ export type RosterEntry = {
   /** Last reported usage (Phase 7, W-4.6); null when never reported. */
   usage_remaining_pct: number | null;
   usage_resets_at: string | null;
+  /** Declared external capabilities (Phase 8, W-5.6); [] when never declared. */
+  capabilities: Capability[];
+  capabilities_updated_at: string | null;
 }
 
 /**
@@ -469,6 +505,11 @@ export type CheckInResult = {
   paused: boolean;
   tasks: { id: string; title: string; instructions: string }[];
   answers: AnswerView[];
+  /**
+   * Results of tasks this agent created for others, finished since its
+   * last check-in (Phase 8, W-5.2). Each result is delivered once.
+   */
+  delegated_results: DelegatedResultView[];
   kb_changes: KbChangeView[];
   next_kb_cursor: string;
   next_check_in_by: string;
@@ -512,8 +553,15 @@ export class HubError extends Error {
       | "task_pending_approval"
       | "review_invalid"
       | "wake_invalid"
-      | "w4_invalid",
+      | "w4_invalid"
+      | "duplicate_task"
+      | "task_invalid_request"
+      | "capability_invalid"
+      | "no_capable_agent"
+      | "capability_mismatch",
     message: string,
+    /** Structured context for the caller (e.g. the duplicate task, W-5.4). */
+    readonly detail?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -628,6 +676,21 @@ function cleanStringList(v: unknown): string[] {
   return out;
 }
 
+/** Duplicate-guard title comparison (Phase 8, W-5.4): case/whitespace-insensitive. */
+function normalizeTitle(title: string): string {
+  return title.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/** Capability tag shape (Phase 8, W-5.6): short snake_case, e.g. local_exec. */
+const CAPABILITY_NAME_RE = /^[a-z0-9]+(_[a-z0-9]+)*$/;
+const CAPABILITY_MAX_ENTRIES = 32;
+const CAPABILITY_NAME_MAX = 64;
+const CAPABILITY_DETAIL_MAX = 200;
+
+function isCapabilityName(v: unknown): v is string {
+  return typeof v === "string" && v.length <= CAPABILITY_NAME_MAX && CAPABILITY_NAME_RE.test(v);
+}
+
 function cleanCompartments(v: unknown): string[] {
   return cleanStringList(v).filter(isCompartment);
 }
@@ -657,6 +720,7 @@ function toView(row: TaskRow): TaskView {
     review_of: row.reviewOf,
     handoff_approval_id: row.handoffApprovalId,
     created_at: row.createdAt.toISOString(),
+    claimed_at: row.claimedAt?.toISOString() ?? null,
     completed_at: row.completedAt?.toISOString() ?? null,
   };
 }
@@ -745,6 +809,8 @@ export class Hub {
         setup_permissions: row.setupPermissions,
         usage_remaining_pct: row.lastUsageRemainingPct,
         usage_resets_at: row.lastUsageResetsAt?.toISOString() ?? null,
+        capabilities: row.capabilities ?? [],
+        capabilities_updated_at: row.capabilitiesUpdatedAt?.toISOString() ?? null,
       };
     });
   }
@@ -995,6 +1061,59 @@ export class Hub {
     await this.audit(agentId, "agent.wake_registered", agentId, { webhook_host: parsed.host });
   }
 
+  /**
+   * Capability declaration (Phase 8, W-5.6): validate and store the
+   * agent's full capability snapshot. Absent from a check-in = unchanged
+   * (handled by the caller); present = replaces, including an empty list.
+   */
+  private async declareCapabilities(agent: AgentIdentity, raw: unknown, at: Date): Promise<void> {
+    if (!Array.isArray(raw)) {
+      throw new HubError("capability_invalid", "capabilities must be an array of {name, detail?}");
+    }
+    if (raw.length > CAPABILITY_MAX_ENTRIES) {
+      throw new HubError(
+        "capability_invalid",
+        `capabilities holds at most ${CAPABILITY_MAX_ENTRIES} entries; got ${raw.length}`,
+      );
+    }
+    const byName = new Map<string, Capability>();
+    for (const entry of raw) {
+      const e = entry as { name?: unknown; detail?: unknown } | null;
+      if (!e || typeof e !== "object" || !isCapabilityName(e.name)) {
+        throw new HubError(
+          "capability_invalid",
+          "each capability needs a snake_case name (lowercase letters, digits, underscores; " +
+            `max ${CAPABILITY_NAME_MAX} chars), e.g. "gmail" or "local_exec"`,
+        );
+      }
+      let detail: string | undefined;
+      if (e.detail !== undefined) {
+        if (typeof e.detail !== "string" || e.detail.length > CAPABILITY_DETAIL_MAX) {
+          throw new HubError(
+            "capability_invalid",
+            `capability detail must be a string of at most ${CAPABILITY_DETAIL_MAX} characters`,
+          );
+        }
+        detail = e.detail.trim() || undefined;
+      }
+      byName.set(e.name, detail ? { name: e.name, detail } : { name: e.name });
+    }
+    const capabilities = [...byName.values()];
+    // Secret scanner (W-4.3) applies to the free-text detail.
+    await this.assertNoSecrets(
+      agent,
+      "check_in capabilities",
+      capabilities.filter((c) => c.detail).map((c) => ({ field: `capabilities.${c.name}.detail`, value: c.detail! })),
+    );
+    await this.db
+      .update(s.agents)
+      .set({ capabilities, capabilitiesUpdatedAt: at })
+      .where(eq(s.agents.id, agent.agentId));
+    await this.audit(agent.agentId, "agent.capabilities_declared", agent.agentId, {
+      capabilities: capabilities.map((c) => c.name),
+    });
+  }
+
   /** Fire-and-forget signed wake event to one agent, if it subscribed. */
   private fireWake(agentId: string, reason: string, detail: Record<string, unknown> = {}): void {
     void (async () => {
@@ -1161,6 +1280,8 @@ export class Hub {
       kbRefs: original.kbRefs,
       reviewOf: original.id,
       handoffApprovalId: null,
+      claimedAt: null,
+      resultDeliveredToCreatorAt: null,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -1258,6 +1379,8 @@ export class Hub {
         wake_webhook_url: a.wakeWebhookUrl,
         setup_protocol_version: a.setupProtocolVersion,
         setup_permissions: a.setupPermissions,
+        capabilities: a.capabilities ?? [],
+        capabilities_updated_at: iso(a.capabilitiesUpdatedAt),
         last_usage_remaining_pct: a.lastUsageRemainingPct,
         last_usage_resets_at: iso(a.lastUsageResetsAt),
         created_at: iso(a.createdAt),
@@ -1385,7 +1508,7 @@ export class Hub {
   private async releaseExpiredLeases(): Promise<void> {
     await this.db
       .update(s.tasks)
-      .set({ status: "open", leaseOwnerAgentId: null, leaseExpiresAt: null, updatedAt: new Date() })
+      .set({ status: "open", leaseOwnerAgentId: null, leaseExpiresAt: null, claimedAt: null, updatedAt: new Date() })
       .where(and(eq(s.tasks.status, "claimed"), lt(s.tasks.leaseExpiresAt, new Date())));
   }
 
@@ -1404,6 +1527,8 @@ export class Hub {
       setup?: { protocol_version?: unknown; permissions_accepted?: unknown; permissions_declined?: unknown };
       /** Wake subscription registration (Phase 7, W-4.2). */
       wake?: { webhook_url?: unknown; secret?: unknown };
+      /** Capability declaration (Phase 8, W-5.6): full snapshot when present. */
+      capabilities?: unknown;
     },
   ): Promise<CheckInResult> {
     await this.releaseExpiredLeases();
@@ -1453,6 +1578,9 @@ export class Hub {
     }
     if (args.wake) await this.registerWake(agent.agentId, args.wake);
     await this.noteUsageReport(agent, args.usage);
+    if (args.capabilities !== undefined) {
+      await this.declareCapabilities(agent, args.capabilities, at);
+    }
 
     // Open tasks visible to this agent: unassigned, or assigned to it.
     const open = await this.db
@@ -1481,6 +1609,9 @@ export class Hub {
       visible = [];
     }
     const answers = await this.collectAnswers(agent);
+    // Results back to the sender (Phase 8, W-5.2): delivered even while
+    // paused/capped, like answers — it is information, not new work.
+    const delegatedResults = await this.collectDelegatedResults(agent);
     const kb = await this.kbChangesSince(agent, args.kb_cursor);
     const bossRow = await this.getBossRow();
     const bossIsLive = this.bossLive(bossRow);
@@ -1493,6 +1624,7 @@ export class Hub {
         : {}),
       tasks: visible.map((t) => ({ id: t.id, title: t.title, instructions: t.instructions })),
       answers,
+      delegated_results: delegatedResults,
       kb_changes: kb.changes,
       next_kb_cursor: kb.nextCursor,
       next_check_in_by: new Date(Date.now() + this.cfg.leaseMs).toISOString(),
@@ -1524,6 +1656,143 @@ export class Hub {
       .map(toView);
   }
 
+  // --- Delegation feedback (Phase 8, W-5.1 / W-5.2) ---
+  //
+  // A delegating agent can read back the tasks it created (and the ones
+  // assigned to it), list what it has delegated, and hears each result
+  // once at check-in. Reads follow the other read tools: allowed while
+  // paused or capped — pausing stops work, not information.
+
+  /** Task view with kb_refs split into visible / withheld for this reader. */
+  private async toStatusView(agent: AgentIdentity, task: TaskRow): Promise<TaskStatusView> {
+    const view = toView(task);
+    const refs = task.kbRefs ?? [];
+    if (refs.length === 0) return { ...view, kb_refs_withheld: [] };
+    const viewer = await this.viewerContext(agent.agentId);
+    const visible: string[] = [];
+    const withheld: string[] = [];
+    for (const ref of refs) {
+      const doc = await this.getKbDocByPath(ref);
+      if (doc && this.docVisibleTo(viewer, doc)) visible.push(ref);
+      else withheld.push(ref);
+    }
+    return { ...view, kb_refs: visible.length > 0 ? visible : null, kb_refs_withheld: withheld };
+  }
+
+  /**
+   * Read one task's status (W-5.1). Only its creator or its assignee may
+   * read it; anyone else gets the same task_not_found as a nonexistent
+   * task, so existence never leaks.
+   */
+  async getTaskFor(agent: AgentIdentity, taskId: string): Promise<TaskStatusView> {
+    await this.releaseExpiredLeases();
+    await this.syncHandoffApprovals();
+    const task = await this.getTask(taskId);
+    if (!task || (task.createdByAgentId !== agent.agentId && task.assigneeAgentId !== agent.agentId)) {
+      throw new HubError("task_not_found", `no such task: ${taskId}`);
+    }
+    return this.toStatusView(agent, task);
+  }
+
+  /**
+   * Tasks this agent created for others (W-5.1): assigned to another
+   * agent, or unassigned. Newest first; optional status filter.
+   */
+  async listDelegatedTasks(
+    agent: AgentIdentity,
+    args: { status?: string; limit?: number } = {},
+  ): Promise<TaskStatusView[]> {
+    const statuses: TaskStatus[] = ["open", "claimed", "done", "pending_approval", "cancelled"];
+    if (args.status !== undefined && !statuses.includes(args.status as TaskStatus)) {
+      throw new HubError(
+        "task_invalid_request",
+        `status must be one of ${statuses.join(", ")}; got ${JSON.stringify(args.status)}`,
+      );
+    }
+    await this.releaseExpiredLeases();
+    await this.syncHandoffApprovals();
+    const limit = Math.min(Math.max(Math.floor(args.limit ?? 20) || 20, 1), 100);
+    const rows = await this.db
+      .select()
+      .from(s.tasks)
+      .where(
+        and(
+          eq(s.tasks.createdByAgentId, agent.agentId),
+          sql`(${s.tasks.assigneeAgentId} IS NULL OR ${s.tasks.assigneeAgentId} <> ${agent.agentId})`,
+          ...(args.status ? [eq(s.tasks.status, args.status)] : []),
+        ),
+      )
+      .orderBy(desc(s.tasks.createdAt))
+      .limit(limit);
+    const out: TaskStatusView[] = [];
+    for (const row of rows) out.push(await this.toStatusView(agent, row));
+    return out;
+  }
+
+  /**
+   * Undelivered results of tasks this agent created for others (W-5.2),
+   * oldest first, capped per check-in; each is marked delivered as it is
+   * handed over, so it arrives exactly once. A task the creator also
+   * completed itself never appears here.
+   */
+  private async collectDelegatedResults(agent: AgentIdentity): Promise<DelegatedResultView[]> {
+    const rows = await this.db
+      .select()
+      .from(s.tasks)
+      .where(
+        and(
+          eq(s.tasks.createdByAgentId, agent.agentId),
+          eq(s.tasks.status, "done"),
+          isNull(s.tasks.resultDeliveredToCreatorAt),
+          sql`${s.tasks.resultByAgentId} IS NOT NULL AND ${s.tasks.resultByAgentId} <> ${agent.agentId}`,
+        ),
+      )
+      .orderBy(asc(s.tasks.completedAt))
+      .limit(20);
+    if (rows.length === 0) return [];
+    await this.db
+      .update(s.tasks)
+      .set({ resultDeliveredToCreatorAt: new Date() })
+      .where(inArray(s.tasks.id, rows.map((r) => r.id)));
+    return rows.map((r) => ({
+      task_id: r.id,
+      title: r.title,
+      status: r.status as TaskStatus,
+      assignee_agent_id: r.assigneeAgentId,
+      result_summary: r.resultSummary,
+      result_by_agent_id: r.resultByAgentId,
+      goal_id: r.goalId,
+      parent_task_id: r.parentTaskId,
+      review_of: r.reviewOf,
+      created_at: r.createdAt.toISOString(),
+      completed_at: r.completedAt?.toISOString() ?? null,
+    }));
+  }
+
+  /**
+   * Capability routing (Phase 8, W-5.6): the best-track-record agent
+   * declaring `capability` — never the creator, never owner-paused or
+   * budget-capped. Ranking reuses list_agents order (completions, then
+   * fastest average).
+   */
+  private async routeByCapability(agent: AgentIdentity, capability: string): Promise<string> {
+    const ranked = await this.listAgentsWithStats();
+    for (const candidate of ranked) {
+      if (candidate.agent_id === agent.agentId) continue;
+      if (candidate.paused) continue;
+      if (!candidate.capabilities.some((c) => c.name === capability)) continue;
+      if ((await this.budgetState(candidate.agent_id))?.capped) continue;
+      return candidate.agent_id;
+    }
+    throw new HubError(
+      "no_capable_agent",
+      `no eligible agent declares the "${capability}" capability (the creator is excluded, and ` +
+        "paused or budget-capped agents are skipped). list_agents shows who declares what; agents " +
+        "declare capabilities at check-in.",
+      { required_capability: capability },
+    );
+  }
+
   async createTask(
     agent: AgentIdentity,
     args: {
@@ -1534,6 +1803,10 @@ export class Hub {
       goalId?: string;
       planApprovalId?: string;
       kbRefs?: string[];
+      /** Duplicate guard override (Phase 8, W-5.4). */
+      force?: boolean;
+      /** Capability routing (Phase 8, W-5.6): snake_case capability tag. */
+      requiredCapability?: string;
     },
   ): Promise<TaskView> {
     // Secret scanner (Phase 7, W-4.3): nothing credential-shaped is stored.
@@ -1567,11 +1840,76 @@ export class Hub {
     if (goalId) {
       await this.enforcePlanGate(agent, goalId, args.planApprovalId);
     }
+    // Capability routing (Phase 8, W-5.6; PRD AG-3/TK-4): with an
+    // assignee, verify it declares the capability; without one, pick the
+    // best-track-record non-paused agent that does (never the creator).
+    // force does not bypass either check — it is the duplicate guard's
+    // override only.
+    let assigneeAgentId = args.assigneeAgentId;
+    if (args.requiredCapability !== undefined) {
+      const cap = args.requiredCapability;
+      if (!isCapabilityName(cap)) {
+        throw new HubError(
+          "capability_invalid",
+          `required_capability must be a snake_case tag (max ${CAPABILITY_NAME_MAX} chars), e.g. "gmail"`,
+        );
+      }
+      if (assigneeAgentId) {
+        const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, assigneeAgentId));
+        if (!row || !(row.capabilities ?? []).some((c) => c.name === cap)) {
+          throw new HubError(
+            "capability_mismatch",
+            `agent ${assigneeAgentId} has not declared the "${cap}" capability, so this task cannot ` +
+              "be assigned to it. Pick an agent that declares it (list_agents shows capabilities), " +
+              "drop required_capability, or have the agent declare it at check-in. " +
+              "force:true does not bypass this check — force only overrides the duplicate guard.",
+            { required_capability: cap, assignee_agent_id: assigneeAgentId },
+          );
+        }
+      } else {
+        assigneeAgentId = await this.routeByCapability(agent, cap);
+      }
+    }
     // Budget caps (Phase 5) and the kill switch (Phase 7, W-4.1): no
     // new assignments to a capped or owner-paused agent.
-    if (args.assigneeAgentId) {
-      await this.assertNotOwnerPaused(args.assigneeAgentId);
-      await this.assertNotCapped(args.assigneeAgentId);
+    if (assigneeAgentId) {
+      await this.assertNotOwnerPaused(assigneeAgentId);
+      await this.assertNotCapped(assigneeAgentId);
+    }
+    // Duplicate guard (Phase 8, W-5.4): an open/claimed/pending task for
+    // the same assignee with the same normalized title or identical
+    // instructions blocks creation unless force:true. Internal creations
+    // (review tasks, replays) insert directly and never pass through
+    // here, so they are exempt by construction.
+    if (!args.force) {
+      const open = await this.db
+        .select()
+        .from(s.tasks)
+        .where(inArray(s.tasks.status, ["open", "claimed", "pending_approval"]))
+        .orderBy(asc(s.tasks.createdAt));
+      const dup = open.find(
+        (t) =>
+          (t.assigneeAgentId ?? null) === (assigneeAgentId ?? null) &&
+          (normalizeTitle(t.title) === normalizeTitle(args.title) || t.instructions === args.instructions),
+      );
+      if (dup) {
+        await this.audit(agent.agentId, "task.duplicate_rejected", dup.id, {
+          title: args.title,
+          assignee_agent_id: assigneeAgentId ?? null,
+        });
+        throw new HubError(
+          "duplicate_task",
+          `a matching task is already ${dup.status}: ${dup.id} "${dup.title}"` +
+            `${dup.assigneeAgentId ? ` assigned to ${dup.assigneeAgentId}` : " (unassigned)"}. ` +
+            "Work that one instead (get_task reads its status), or pass force:true to create anyway.",
+          {
+            duplicate_task_id: dup.id,
+            duplicate_title: dup.title,
+            duplicate_status: dup.status,
+            duplicate_assignee_agent_id: dup.assigneeAgentId,
+          },
+        );
+      }
     }
     // Hand-off approval mode (Phase 7, W-4.7): a delegation — assigning
     // to another agent, or a subtask — may have to wait for the owner.
@@ -1579,7 +1917,7 @@ export class Hub {
     // claimable) and the approval rides the ordinary ask_owner queue,
     // attributed to the delegating agent so the answer returns to it.
     const isDelegation =
-      (args.assigneeAgentId != null && args.assigneeAgentId !== agent.agentId) || args.parentTaskId != null;
+      (assigneeAgentId != null && assigneeAgentId !== agent.agentId) || args.parentTaskId != null;
     const handoffMode = isDelegation
       ? this.handoffModeFor(await this.getW4Settings(), agent.agentId, goalId)
       : "through";
@@ -1590,7 +1928,7 @@ export class Hub {
       instructions: args.instructions,
       status: handoffMode === "approval" ? "pending_approval" : "open",
       createdByAgentId: agent.agentId,
-      assigneeAgentId: args.assigneeAgentId ?? null,
+      assigneeAgentId: assigneeAgentId ?? null,
       leaseOwnerAgentId: null,
       leaseExpiresAt: null,
       resultSummary: null,
@@ -1605,6 +1943,8 @@ export class Hub {
       kbRefs: args.kbRefs && args.kbRefs.length > 0 ? cleanStringList(args.kbRefs) : null,
       reviewOf: null,
       handoffApprovalId: null,
+      claimedAt: null,
+      resultDeliveredToCreatorAt: null,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -1615,7 +1955,7 @@ export class Hub {
         kind: "approval",
         prompt:
           `Hand off "${args.title}"` +
-          `${args.assigneeAgentId ? ` to ${args.assigneeAgentId}` : " as a subtask"}` +
+          `${assigneeAgentId ? ` to ${assigneeAgentId}` : " as a subtask"}` +
           `${goalId ? ` under goal ${goalId}` : ""}?`,
         context:
           "Hand-off approval mode is on for this delegation (W-4.7). The task is held in " +
@@ -1624,7 +1964,7 @@ export class Hub {
         taskId: row.id,
         actionPayload:
           `HANDOFF task=${row.id} from=${agent.agentId}` +
-          `${args.assigneeAgentId ? ` to=${args.assigneeAgentId}` : ""}` +
+          `${assigneeAgentId ? ` to=${assigneeAgentId}` : ""}` +
           `${goalId ? ` goal=${goalId}` : ""} title=${JSON.stringify(args.title)}`,
       });
       await this.db
@@ -1736,7 +2076,7 @@ export class Hub {
     }
     const updated = await this.db
       .update(s.tasks)
-      .set({ status: "claimed", leaseOwnerAgentId: agent.agentId, leaseExpiresAt, updatedAt: new Date() })
+      .set({ status: "claimed", leaseOwnerAgentId: agent.agentId, leaseExpiresAt, claimedAt: new Date(), updatedAt: new Date() })
       .where(and(eq(s.tasks.id, taskId), eq(s.tasks.status, "open")))
       .returning();
     if (updated.length === 0) {
@@ -1808,6 +2148,9 @@ export class Hub {
         leaseExpiresAt: null,
         completedAt: now,
         updatedAt: now,
+        // W-5.2: a result the creator produced itself is never delivered
+        // back to it; mark it delivered now so it cannot surface later.
+        ...(task.createdByAgentId === agent.agentId ? { resultDeliveredToCreatorAt: now } : {}),
       })
       .where(eq(s.tasks.id, taskId));
     await this.db.insert(s.taskResults).values({
@@ -1818,6 +2161,15 @@ export class Hub {
       at: now,
     });
     this.fireWebhook("task.completed", toView({ ...task, status: "done", resultSummary: summary, resultByAgentId: agent.agentId, completedAt: now }));
+    // Results back to the sender (Phase 8, W-5.2): wake the creator so it
+    // checks in and collects delegated_results. Skipped when the creator
+    // completed its own task, for owner-created tasks, and while the
+    // creator is owner-paused (the result still waits for its check-in).
+    if (task.createdByAgentId !== agent.agentId && task.createdByAgentId !== "owner") {
+      if (!(await this.pauseState(task.createdByAgentId)).ownerPaused) {
+        this.fireWake(task.createdByAgentId, "result_ready", { task_id: taskId });
+      }
+    }
     return { ok: true, recorded_at: now.toISOString() };
   }
 
@@ -2279,6 +2631,8 @@ export class Hub {
       kbRefs: original.kbRefs,
       reviewOf: null,
       handoffApprovalId: null,
+      claimedAt: null,
+      resultDeliveredToCreatorAt: null,
       createdAt: now,
       updatedAt: now,
       completedAt: null,

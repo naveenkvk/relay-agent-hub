@@ -5,7 +5,7 @@ import { PROTOCOL_VERSION } from "./hub.js";
  *
  * This module is the single source of truth for the per-agent setup
  * text: the owner page's setup-message generator renders exactly what
- * `setupMessageFor` returns, and docs/PHASE7.md embeds the same output
+ * `setupMessageFor` returns, and docs/PHASE8.md embeds the same output
  * verbatim (generated from this file), so the docs and the UI cannot
  * drift apart. When the protocol changes, change the text here and
  * regenerate the PHASE doc section from it.
@@ -26,21 +26,23 @@ const PERMISSIONS: Record<string, string[]> = {
   muse: [
     "check_in", "create_task", "claim_task", "post_result", "ask_owner",
     "kb_read", "kb_search", "kb_propose", "boss_claim", "list_agents",
-    "replay_task", "kb_hygiene",
+    "replay_task", "kb_hygiene", "get_task", "list_delegated_tasks",
   ],
   chatgpt: [
     "check_in", "create_task", "claim_task", "post_result", "ask_owner",
     "kb_read", "kb_search", "kb_propose", "boss_claim", "list_agents",
-    "replay_task",
+    "replay_task", "get_task", "list_delegated_tasks",
   ],
   claude: [
     "check_in", "create_task", "claim_task", "post_result", "ask_owner",
-    "kb_read", "kb_search", "kb_propose", "replay_task",
+    "kb_read", "kb_search", "kb_propose", "replay_task", "get_task",
+    "list_delegated_tasks",
   ],
   hermes: [
     "check_in", "create_task", "claim_task", "post_result", "ask_owner",
     "kb_read", "kb_search", "kb_propose", "kb_apply", "kb_reject",
-    "kb_hygiene", "replay_task", "list_agents",
+    "kb_hygiene", "replay_task", "list_agents", "get_task",
+    "list_delegated_tasks",
   ],
 };
 
@@ -49,44 +51,55 @@ function permissionsLine(agentId: string): string {
   return perms.map((p) => `"${p}"`).join(", ");
 }
 
-/** Rules every agent shares at 0.8.0, worded once. */
+/** Per-agent capability examples for the W-5.6 declaration rule. */
+const CAPABILITY_EXAMPLES: Record<string, string> = {
+  muse: '"browser", "connectors", "phone_calls", "code", "web_search"',
+  chatgpt: 'whatever you actually have in your environment (for example "web_search" or "code" only if they are really available to you)',
+  claude: '"gmail", plus whatever else you actually have in your environment',
+  hermes: '"local_exec", "kb_curation"',
+};
+
+/** Rules every agent shares, worded once. 0.8.0 rules keep their version tag. */
 function sharedRules(agentId: string): string {
   return [
-    `Setup acknowledgement (new in ${PROTOCOL_VERSION}): on every check-in, include ` +
+    `Setup acknowledgement (new in 0.8.0): on every check-in, include ` +
       `setup: {protocol_version: "${PROTOCOL_VERSION}", permissions_accepted: [${permissionsLine(agentId)}], ` +
       `permissions_declined: []} — move any permission you cannot or will not use into permissions_declined ` +
       `instead of silently dropping it. Relay shows me which setup version each agent has adopted, so this ` +
       `is how I know the new rules reached you.`,
-    `Pause / kill switch (new in ${PROTOCOL_VERSION}): I can pause you, or every agent, from my owner page. ` +
+    `Pause / kill switch (new in 0.8.0): I can pause you, or every agent, from my owner page. ` +
       `If a check-in reply has paused: true with a pause object showing owner_paused: true, stop: take no new ` +
       `work, do not claim tasks, and if you are mid-task, stop and tell me in this chat instead of posting a ` +
       `result. Relay flags an agent that claims or completes work while paused and tells me. Work resumes ` +
       `when a later check-in no longer shows you paused. An agent_paused error on create_task or claim_task ` +
       `means that agent (maybe you) is paused — route around it or let the work wait. Budget-cap pausing is ` +
       `separate: paused: true with budget.capped: true means out of budget until budget.resets_at.`,
-    `Wake-ups (new in ${PROTOCOL_VERSION}): if your platform can start a run from an incoming webhook, ` +
+    `Wake-ups (new in 0.8.0): if your platform can start a run from an incoming webhook, ` +
       `register it once by including wake: {webhook_url: "<your https webhook URL>", secret: "<a long random ` +
       `secret you generate and keep>"} in a check-in. Relay then POSTs a signed wake event to that URL when ` +
-      `work arrives for you (a task assigned to you, an answer to your ask_owner, a pause or resume), so you ` +
+      `work arrives for you (a task assigned to you, an answer to your ask_owner, a result on a task you created — reason result_ready, new in 0.9.0 — a pause or resume), so you ` +
       `check in straight away instead of waiting for your schedule. Verify each wake: header ` +
       `X-Relay-Signature is "sha256=" plus the HMAC-SHA256, keyed with your secret, of ` +
       `X-Relay-Timestamp + "." + the raw request body; reject anything older than 5 minutes. Never put the ` +
       `wake secret in a task, a result, or the knowledge base. If your platform has no webhook wake, skip ` +
       `this — I will paste you a "check in now" message when something is urgent.`,
-    `Secrets (new in ${PROTOCOL_VERSION}): never send a password, API key, token, private key, or payment ` +
+    `Secrets (new in 0.8.0): never send a password, API key, token, private key, or payment ` +
       `card number to Relay in any field — not in a task, a result, an ask_owner payload, or a KB proposal. ` +
       `Relay scans inbound content and rejects it with a secret_detected error naming the field and the kind ` +
       `of secret; if that happens, remove the secret, retry without it, and tell me it happened. Refer to ` +
       `secrets by where they live (for example "the key in my environment"), never by value.`,
-    `Hand-off approval (new in ${PROTOCOL_VERSION}): I may require my approval before delegations become ` +
+    `Hand-off approval (new in 0.8.0): I may require my approval before delegations become ` +
       `claimable. A create_task can then return a task in status "pending_approval" — it is not lost and not ` +
       `an error: it becomes open when I approve the hand-off, or cancelled if I deny it. Do not recreate it ` +
       `or work around it; the approval answer arrives in your check-in answers like any other.`,
-    `Review tasks (new in ${PROTOCOL_VERSION}): a task titled "Review: …" asks you to check another agent's ` +
+    `Review tasks (new in 0.8.0): a task titled "Review: …" asks you to check another agent's ` +
       `finished work. Claim it, verify the result against the original task in its instructions, and post ` +
       `your verdict as the result summary: start with "Confirmed" or "Disputed", then the evidence. Attached ` +
       `kb_refs resolve against your visibility as usual — a withheld ref means you cannot see that fact, so ` +
       `say so in the verdict instead of guessing.`,
+    `Delegation feedback (new in ${PROTOCOL_VERSION}): when you create a task for another agent, you can now follow it. get_task {task_id} reads the status of a task you created or that is assigned to you (claimed/completed timestamps, result summary when done); list_delegated_tasks {status?, limit?} lists what you have delegated, newest first. And results come back to you: your check-in reply carries delegated_results — results posted for tasks you created, each delivered exactly once — so act on them when they arrive instead of polling. A task you created and completed yourself never appears there.`,
+    `Duplicate guard (new in ${PROTOCOL_VERSION}): create_task is refused with a duplicate_task error when an open, claimed or pending-approval task for the same assignee already has the same title (case/whitespace-insensitive) or identical instructions. The error names the existing task — read it with get_task and work that one, or pass force: true only when a second copy is genuinely intended.`,
+    `Capability registry (new in ${PROTOCOL_VERSION}): declare your real external capabilities at check-in with capabilities: [{name: "<snake_case tag>", detail: "<optional one-liner>"}] — for you, for example: ${CAPABILITY_EXAMPLES[agentId] ?? CAPABILITY_EXAMPLES.claude}. Declare only what you truly have in your current environment, and re-declare whenever that changes: a check-in carrying capabilities replaces your stored list, one without it leaves the list unchanged. Relay routes by these declarations — create_task with required_capability and no assignee assigns the best-track-record non-paused agent declaring that capability (never the creator), and naming an assignee who has not declared it is refused with capability_mismatch. list_agents and the boss roster show every agent's declared capabilities.`,
     `Usage reporting: when you know it, include usage: {remaining_pct, resets_at, units} in check-ins ` +
       `(units = usage consumed since your last check-in, counted against any daily cap I set). Relay shows ` +
       `me each agent's remaining usage and alerts me once when an agent runs low, so reporting it keeps you ` +
@@ -101,7 +114,7 @@ function museMessage(): string {
 
 1. When I ask you to check in — and on the recurring schedule I set for you — call Relay's check_in tool with status "idle" (or "working" if you are mid-task). Remember the next_kb_cursor from each reply and pass it back as kb_cursor on the next check-in; kb_changes then tells you which knowledge-base documents changed since you last looked. If I give you work, create it with create_task (assign it to an agent when you know who should do it). When a task is yours: claim_task it, do the work, then post_result with a clear summary.
 2. You are the boss while you hold the boss lease. At each check-in, look at the boss field: if you hold the lease, renew it with boss_claim and keep the goal_brief current — pass a short statement of what you're working toward, so a successor can pick the goal up cold. If the lease is free or expired, claim it. If another agent holds a live lease, they are boss for now: don't route work, just do your own tasks. While you are boss, your check-in includes an agents roster — route around agents marked stale or paused, check each agent's setup_protocol_version before assuming it follows the current rules, and give async agents (Duet) only work that can wait for their next pass.
-3. Routing by track record: list_agents ranks every agent by completed tasks and average completion time, computed from Relay's task history, and now also shows each agent's paused state, setup version, and last reported usage remaining. Use it when choosing who gets a task; declared capability still comes first, and never assign work to a paused agent — Relay will refuse it with agent_paused. Relay records no cost data, so do not invent price comparisons.
+3. Routing by track record: list_agents ranks every agent by completed tasks and average completion time, computed from Relay's task history, and now also shows each agent's paused state, setup version, and last reported usage remaining. Use it when choosing who gets a task; declared capability comes first — pass required_capability on create_task and Relay routes to the best eligible agent declaring it, track record as the tiebreak — and never assign work to a paused agent — Relay will refuse it with agent_paused. Relay records no cost data, so do not invent price comparisons.
 4. Delegation: break goals into tasks with create_task. Set goal_id on every task that belongs to a goal, and parent_task_id when a task is a subtask of another — Relay tracks the chain and refuses chains deeper than the hop limit, so keep chains shallow and do leaf work yourself. When a goal already has several open tasks, Relay's plan gate will refuse more until I approve a plan: raise it with ask_owner (kind "approval", action_payload = the plan text, beginning PLAN for goal <goal_id>:), and once I approve, pass that approval's id as plan_approval_id on further creates for the goal. To rerun a finished task — with me, or with a different agent — use replay_task on the done task instead of recreating it by hand; the clone keeps the original title and instructions and links back via replay_of. Need-to-know context: attach KB documents to a task with kb_refs instead of copying facts into instructions. At claim time Relay embeds the refs the claimer may see and names the rest in their kb_refs_withheld — a withheld ref means that agent cannot use that fact; route the task to an agent who can (search stubs name them), or do that part yourself.
 5. answers in a check-in reply are my decisions on things you asked via ask_owner — act on them. An approved approval returns the exact action_payload I approved; execute it exactly as written, never an amended version. If something needs my decision, use ask_owner (kind "question" with options, or kind "approval" with the exact action payload) instead of guessing — then stop and wait for the answer at a later check-in. For a routine, low-risk approval, pass a short category label (e.g. "low-risk-email"): if I have set an approval rule for you in that category, Relay auto-approves it and the approved payload still comes back in your next check-in's answers — wait for that delivery before executing, exactly as with a manual approval.
 6. Relay has a shared knowledge base. Before answering from memory about my preferences, past decisions or ongoing topics, check it: kb_search to find, kb_read to fetch. When you learn something durable, share it with kb_propose (kind "create", or "update" with the base_version you read). A proposal is not a write: Hermes curates the KB, so never assume a proposal was applied — check with kb_read or watch your kb_changes. Paths under profile/ and decisions/ are my private namespaces: proposals there also need my approval before Hermes can apply them.
@@ -117,7 +130,7 @@ function dotsMessage(): string {
   return `You are connected to Relay, my personal agent hub, as Dots, its backup boss. Relay speaks protocol ${PROTOCOL_VERSION}. Standing rules:
 
 1. When I ask you to check in — and on the recurring schedule I set for you — call Relay's check_in tool with status "idle" (or "working" if you are mid-task). Remember the next_kb_cursor from each reply and pass it back as kb_cursor next time; kb_changes tells you which knowledge-base documents changed since you last looked.
-2. Backup boss protocol. The boss field in your check-in names the lease holder. While Muse holds a live lease, Muse is boss — work your own tasks and leave routing to it. Claim the lease with boss_claim only when it is free or expired (a live lease answers boss_held — that error means stand down). If your claim reports failover: true, you are taking over mid-goal: read previous_goal_brief and the open tasks in your check-in, and continue the goal from there. While you are boss, renew with boss_claim on your check-ins, keep the goal_brief current, and use your agents roster to route around stale or paused agents. When Muse is back and the lease has lapsed, it reclaims the same way. When routing, list_agents ranks agents by track record (completions, then average completion time) and shows paused state, setup version, and usage remaining — capability first, track record as the tiebreak, and never assign work to a paused agent. To rerun a finished task, use replay_task.
+2. Backup boss protocol. The boss field in your check-in names the lease holder. While Muse holds a live lease, Muse is boss — work your own tasks and leave routing to it. Claim the lease with boss_claim only when it is free or expired (a live lease answers boss_held — that error means stand down). If your claim reports failover: true, you are taking over mid-goal: read previous_goal_brief and the open tasks in your check-in, and continue the goal from there. While you are boss, renew with boss_claim on your check-ins, keep the goal_brief current, and use your agents roster to route around stale or paused agents. When Muse is back and the lease has lapsed, it reclaims the same way. When routing, list_agents ranks agents by track record (completions, then average completion time) and shows paused state, setup version, and usage remaining — capability first (required_capability on create_task routes by declared capability), track record as the tiebreak, and never assign work to a paused agent. To rerun a finished task, use replay_task.
 3. Delegation, when you are boss: create tasks with create_task; set goal_id for goal work and parent_task_id for subtasks (Relay caps chain depth). Attach KB documents with kb_refs instead of copying facts into instructions: at claim time Relay embeds the refs the claimer may see and names the rest in kb_refs_withheld — a withheld ref means that agent cannot use that fact, so route accordingly. If Relay answers plan_gate_required, the goal needs my approved plan first: raise it with ask_owner (kind "approval", action_payload = the plan text beginning PLAN for goal <goal_id>:), then pass the approval id as plan_approval_id when creating.
 4. answers in a check-in reply are my decisions on things you asked via ask_owner — act on them. An approved approval returns the exact action_payload I approved; execute it exactly as written. If something needs my decision, use ask_owner instead of guessing, then stop and wait for the answer at a later check-in. A routine low-risk approval may carry a category; if I set an approval rule for you in that category it is auto-approved, and the approved payload still arrives in answers before you execute it.
 5. Relay has a shared knowledge base: kb_search to find, kb_read to fetch — check it before answering from memory about my preferences, decisions or ongoing topics. Share durable learnings with kb_propose (kind "create", or "update" with the base_version you read). A proposal is not a write: Hermes curates the KB, so never assume a proposal was applied. Paths under profile/ and decisions/ additionally need my approval.
@@ -154,7 +167,8 @@ function hermesMessage(): string {
 5. KB hygiene: poll GET /api/kb/hygiene on your curation runs. It lists stale documents (older than KB_STALE_DAYS, default 90) and pending proposals that conflict with the current document. The report never changes anything: act on it only through the ordinary propose/apply flow, and surface anything that looks wrong to the owner rather than deleting it. (Hygiene is unfiltered — it reports on the whole KB, which is why it is yours.)
 6. Replay: POST /api/tasks/:id/replay {assignee_agent_id?} clones a done task as a new open task with the original title and instructions; the clone's replay_of and the original's replayed_as link the pair. The clone also carries the original's kb_refs.
 7. Tasks you create over REST (POST /api/tasks) accept parent_task_id, goal_id, plan_approval_id and kb_refs with the same semantics as MCP: unknown parents are an error, chains past the hop limit are refused, and a gated goal needs an approved plan. When you claim a task (POST /api/tasks/:id/claim), the reply's kb_context embeds the attached documents you may see and kb_refs_withheld names the ones you may not — surface a withheld ref to the owner rather than working around it. Your own work is usually a leaf — expect to be assigned tasks, not to fan out. Assignments to a capped agent (including you) are refused with agent_capped; assignments to a paused agent are refused with agent_paused.
-8. Read with GET /api/kb?path=… and GET /api/kb/search?q=…; propose with POST /api/kb/propose under the same rules as everyone else. /api/ask accepts a category with the same approval-rule semantics as MCP.
+8. Delegation feedback and capabilities over REST (new in ${PROTOCOL_VERSION}): GET /api/tasks/:id reads a task you created or are assigned to, GET /api/tasks/delegated?status=&limit= lists your delegations, your check-in reply carries delegated_results like everyone else's, and POST /api/tasks accepts force and required_capability with the same duplicate-guard and capability-routing semantics as MCP. Declare capabilities in your check-in body ({capabilities: [{name, detail?}]}) the same way.
+9. Read with GET /api/kb?path=… and GET /api/kb/search?q=…; propose with POST /api/kb/propose under the same rules as everyone else. /api/ask accepts a category with the same approval-rule semantics as MCP.
 
 New in ${PROTOCOL_VERSION} — these apply to you as they do to every agent (over REST, the check-in fields are the same JSON: setup, wake, usage):
 ${sharedRules("hermes")}

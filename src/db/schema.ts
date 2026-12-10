@@ -18,7 +18,8 @@ import { bigint, boolean, check, customType, doublePrecision, integer, jsonb, pg
  * and an owner-settings table for the trust knobs. Phase 7 (W-4) adds
  * the owner kill switch, wake subscriptions, setup acknowledgement,
  * last-reported usage on agents, and review / hand-off-approval linkage
- * on tasks.
+ * on tasks. Phase 8 (W-5) adds delegation feedback on tasks: when a task
+ * was claimed, and when its result was delivered back to its creator.
  */
 
 export const agents = pgTable("agents", {
@@ -75,6 +76,18 @@ export const agents = pgTable("agents", {
   lastUsageRemainingPct: doublePrecision("last_usage_remaining_pct"),
   lastUsageResetsAt: timestamp("last_usage_resets_at", { withTimezone: true }),
   lowUsageAlerted: boolean("low_usage_alerted").notNull().default(false),
+  /**
+   * Capability registry (Phase 8, W-5.6; PRD AG-3/TK-4): the external
+   * capabilities this agent declares at check-in — [{name, detail?}] with
+   * snake_case names (gmail, local_exec, browser, …). Full-snapshot
+   * semantics: a check-in carrying capabilities replaces the list, one
+   * without leaves it unchanged. Routing (required_capability) reads it.
+   */
+  capabilities: jsonb("capabilities")
+    .$type<{ name: string; detail?: string }[]>()
+    .notNull()
+    .default([]),
+  capabilitiesUpdatedAt: timestamp("capabilities_updated_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -127,6 +140,21 @@ export const tasks = pgTable("tasks", {
    * the task; denial or expiry cancels it. Null for ordinary tasks.
    */
   handoffApprovalId: text("handoff_approval_id"),
+  /**
+   * Delegation feedback (Phase 8, W-5.1): when the current lease holder
+   * claimed the task (open → claimed). Cleared when a lease expires back
+   * to open; kept after completion so the creator can see the timeline.
+   * Null for tasks never claimed (and pre-Phase-8 rows).
+   */
+  claimedAt: timestamp("claimed_at", { withTimezone: true }),
+  /**
+   * Results back to the sender (Phase 8, W-5.2): set when the task's
+   * result is handed to its creator in a check-in's delegated_results
+   * (deliver once, like approval answers). Also set at completion when
+   * creator == completer, and backfilled by migration 0007 for tasks
+   * already done before Phase 8 so history is not re-delivered.
+   */
+  resultDeliveredToCreatorAt: timestamp("result_delivered_to_creator_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   completedAt: timestamp("completed_at", { withTimezone: true }),

@@ -16,8 +16,9 @@ function agentFrom(extra: unknown): AgentIdentity {
 function toolError(err: unknown) {
   const code = err instanceof HubError ? err.code : "internal_error";
   const message = err instanceof Error ? err.message : String(err);
+  const detail = err instanceof HubError ? err.detail : undefined;
   return {
-    content: [{ type: "text" as const, text: JSON.stringify({ error: code, message }) }],
+    content: [{ type: "text" as const, text: JSON.stringify({ error: code, message, ...(detail ?? {}) }) }],
     isError: true,
   };
 }
@@ -42,8 +43,19 @@ const taskViewSchema = {
   review_of: z.string().nullable(),
   handoff_approval_id: z.string().nullable(),
   created_at: z.string(),
+  claimed_at: z.string().nullable(),
   completed_at: z.string().nullable(),
 };
+
+const taskStatusViewSchema = {
+  ...taskViewSchema,
+  kb_refs_withheld: z.array(z.string()),
+};
+
+const capabilitySchema = z.object({
+  name: z.string(),
+  detail: z.string().optional(),
+});
 
 const bossStatusSchema = {
   holder_agent_id: z.string().nullable(),
@@ -143,7 +155,7 @@ export function buildMcpServer(hub: Hub): McpServer {
     {
       title: "Check in with Relay",
       description:
-        "Report your status to Relay and receive your assigned tasks, answered questions, knowledge changes since your cursor, and Relay's protocol version. Include setup {protocol_version, permissions_accepted, permissions_declined} on every check-in (W-4.5), usage {remaining_pct, resets_at, units} when you know it, and wake {webhook_url, secret} once to register for signed wake events (W-4.2). If the reply has paused: true with a pause object, the owner has paused you: stop and take no new work.",
+        "Report your status to Relay and receive your assigned tasks, answered questions, delegated_results (results of tasks you created for others, delivered once, W-5.2), knowledge changes since your cursor, and Relay's protocol version. Include setup {protocol_version, permissions_accepted, permissions_declined} on every check-in (W-4.5), capabilities [{name, detail?}] declaring your real external capabilities (W-5.6; full snapshot when present), usage {remaining_pct, resets_at, units} when you know it, and wake {webhook_url, secret} once to register for signed wake events (W-4.2). If the reply has paused: true with a pause object, the owner has paused you: stop and take no new work.",
       annotations: { readOnlyHint: true },
       inputSchema: {
         status: z.string().optional().describe("working | idle | blocked"),
@@ -157,7 +169,7 @@ export function buildMcpServer(hub: Hub): McpServer {
         kb_cursor: z.string().optional(),
         setup: z
           .object({
-            protocol_version: z.string().describe("The setup-message protocol version you have adopted, e.g. 0.8.0."),
+            protocol_version: z.string().describe("The setup-message protocol version you have adopted, e.g. 0.9.0."),
             permissions_accepted: z.array(z.string()).optional(),
             permissions_declined: z.array(z.string()).optional(),
           })
@@ -170,6 +182,16 @@ export function buildMcpServer(hub: Hub): McpServer {
           })
           .optional()
           .describe("Wake subscription (W-4.2): register once; Relay POSTs a signed wake event when work arrives."),
+        capabilities: z
+          .array(
+            z.object({
+              name: z.string().describe("Snake_case capability tag, e.g. gmail, local_exec, browser, phone_calls."),
+              detail: z.string().optional().describe("Optional one-line description (max 200 chars)."),
+            }),
+          )
+          .max(32)
+          .optional()
+          .describe("Capability declaration (W-5.6): your real external capabilities. Present = replaces the stored list; absent = unchanged."),
       },
       outputSchema: {
         protocol_version: z.string(),
@@ -183,6 +205,21 @@ export function buildMcpServer(hub: Hub): McpServer {
             decision: z.string(),
             note: z.string().optional(),
             action_payload: z.string().optional(),
+          }),
+        ),
+        delegated_results: z.array(
+          z.object({
+            task_id: z.string(),
+            title: z.string(),
+            status: z.string(),
+            assignee_agent_id: z.string().nullable(),
+            result_summary: z.string().nullable(),
+            result_by_agent_id: z.string().nullable(),
+            goal_id: z.string().nullable(),
+            parent_task_id: z.string().nullable(),
+            review_of: z.string().nullable(),
+            created_at: z.string(),
+            completed_at: z.string().nullable(),
           }),
         ),
         kb_changes: z.array(
@@ -219,6 +256,8 @@ export function buildMcpServer(hub: Hub): McpServer {
                 .nullable(),
               usage_remaining_pct: z.number().nullable(),
               usage_resets_at: z.string().nullable(),
+              capabilities: z.array(capabilitySchema),
+              capabilities_updated_at: z.string().nullable(),
             }),
           )
           .optional(),
@@ -312,7 +351,7 @@ export function buildMcpServer(hub: Hub): McpServer {
     {
       title: "Create a task in Relay",
       description:
-        "Create a task for yourself or another agent. Optionally name the assignee; unassigned tasks are visible to every agent until one claims them. Delegation: pass parent_task_id to make this a subtask (Relay computes its hop_count; creation fails past the hop limit) and goal_id to group it under a goal — once a goal has several open tasks, further creation needs an owner-approved plan (plan_approval_id). Need-to-know context (W-1.6): pass kb_refs with KB document paths and Relay embeds the ones the claimer may see into their claim, naming the rest as withheld.",
+        "Create a task for yourself or another agent. Optionally name the assignee; unassigned tasks are visible to every agent until one claims them. Delegation: pass parent_task_id to make this a subtask (Relay computes its hop_count; creation fails past the hop limit) and goal_id to group it under a goal — once a goal has several open tasks, further creation needs an owner-approved plan (plan_approval_id). Need-to-know context (W-1.6): pass kb_refs with KB document paths and Relay embeds the ones the claimer may see into their claim, naming the rest as withheld. Duplicate guard (W-5.4): creation is refused with duplicate_task when an open/claimed/pending task for the same assignee has the same title (case/whitespace-insensitive) or identical instructions — pass force: true to create anyway. Capability routing (W-5.6): pass required_capability (a snake_case tag) without an assignee and Relay assigns the best-track-record non-paused agent declaring it (never you); with an assignee, Relay verifies it declares the capability (capability_mismatch; force does not bypass that).",
       annotations: { readOnlyHint: false },
       inputSchema: {
         title: z.string(),
@@ -328,6 +367,14 @@ export function buildMcpServer(hub: Hub): McpServer {
           .array(z.string())
           .optional()
           .describe("KB document paths to attach as need-to-know context (W-1.6). At claim time Relay embeds the bodies of the refs the claimer may see and names the rest in kb_refs_withheld."),
+        force: z
+          .boolean()
+          .optional()
+          .describe("Override the duplicate guard (W-5.4) and create even if a matching open task exists. Does not bypass capability checks."),
+        required_capability: z
+          .string()
+          .optional()
+          .describe("Capability tag the assignee must declare (W-5.6), e.g. gmail. Without assignee_agent_id, Relay routes to the best eligible agent declaring it."),
       },
       outputSchema: taskViewSchema,
     },
@@ -341,10 +388,64 @@ export function buildMcpServer(hub: Hub): McpServer {
           goalId: args.goal_id,
           planApprovalId: args.plan_approval_id,
           kbRefs: args.kb_refs,
+          force: args.force,
+          requiredCapability: args.required_capability,
         });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(task) }],
           structuredContent: task,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_task",
+    {
+      title: "Read a task's status",
+      description:
+        "Read one task you created or that is assigned to you: status, assignee, creator, goal/parent/review linkage, created/claimed/completed timestamps, and the result summary when done (W-5.1). kb_refs lists the attached paths you may see; kb_refs_withheld names the rest (paths only, never bodies). A task you neither created nor are assigned to reads as task_not_found.",
+      annotations: { readOnlyHint: true },
+      inputSchema: { task_id: z.string() },
+      outputSchema: taskStatusViewSchema,
+    },
+    async (args, extra) => {
+      try {
+        const task = await hub.getTaskFor(agentFrom(extra), args.task_id);
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(task) }],
+          structuredContent: task,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_delegated_tasks",
+    {
+      title: "List tasks you delegated",
+      description:
+        "Tasks you created for other agents (assigned to someone else, or unassigned), newest first (W-5.1). Optionally filter by status (open, claimed, done, pending_approval, cancelled). Default limit 20, max 100.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        status: z.string().optional().describe("open | claimed | done | pending_approval | cancelled"),
+        limit: z.number().int().min(1).max(100).optional().describe("Max tasks (default 20)."),
+      },
+      outputSchema: {
+        tasks: z.array(z.object(taskStatusViewSchema)),
+      },
+    },
+    async (args, extra) => {
+      try {
+        const tasks = await hub.listDelegatedTasks(agentFrom(extra), { status: args.status, limit: args.limit });
+        const out = { tasks };
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],
+          structuredContent: out,
         };
       } catch (err) {
         return toolError(err);
@@ -666,6 +767,8 @@ export function buildMcpServer(hub: Hub): McpServer {
               .nullable(),
             usage_remaining_pct: z.number().nullable(),
             usage_resets_at: z.string().nullable(),
+            capabilities: z.array(capabilitySchema),
+            capabilities_updated_at: z.string().nullable(),
             completed_count: z.number(),
             success_count: z.number(),
             failure_count: z.number(),
