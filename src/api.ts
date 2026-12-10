@@ -203,7 +203,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
     if (!(await requireHermes(req, reply))) return reply;
     const q = req.query as { path?: string };
     try {
-      return reply.send(await hub.kbRead({ path: q.path }));
+      return reply.send(await hub.kbRead(HERMES, { path: q.path }));
     } catch (err) {
       return sendHubError(reply, err);
     }
@@ -217,7 +217,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
     }
     const limit = q.limit ? Number(q.limit) : undefined;
     try {
-      return reply.send({ results: await hub.kbSearch({ query: q.q, limit }) });
+      return reply.send({ results: await hub.kbSearch(HERMES, { query: q.q, limit }) });
     } catch (err) {
       return sendHubError(reply, err);
     }

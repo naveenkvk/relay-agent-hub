@@ -409,7 +409,7 @@ export function buildMcpServer(hub: Hub): McpServer {
     {
       title: "Read a knowledge-base document or list documents",
       description:
-        "Read the shared knowledge base. With a path that matches a document exactly, returns the full document (title, body, version). With a path prefix (e.g. 'topics/'), or no path, lists documents with their paths, titles and versions. Pass the kb_cursor you get here into check_in to follow changes.",
+        "Read the shared knowledge base. With a path that matches a document exactly, returns the full document (title, body, version). With a path prefix (e.g. 'topics/'), or no path, lists documents with their paths, titles and versions. Pass the kb_cursor you get here into check_in to follow changes. Trust tiers (W-1): you are served only the documents your tier and compartments allow — a document you may not see reads as not found, and listings show only visible documents.",
       annotations: { readOnlyHint: true },
       inputSchema: {
         path: z
@@ -422,9 +422,9 @@ export function buildMcpServer(hub: Hub): McpServer {
         documents: z.array(z.object(kbDocSummarySchema)),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const out = await hub.kbRead({ path: args.path });
+        const out = await hub.kbRead(agentFrom(extra), { path: args.path });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],
           structuredContent: out,
@@ -440,7 +440,7 @@ export function buildMcpServer(hub: Hub): McpServer {
     {
       title: "Search the knowledge base",
       description:
-        "Full-text search across KB document titles and bodies, ranked (title matches weigh more). Returns each hit's path, title, a highlighted snippet, and version. Use kb_read to fetch the full document.",
+        "Full-text search across KB document titles and bodies, ranked (title matches weigh more). Returns each hit's path, title, a highlighted snippet, and version. Use kb_read to fetch the full document. Trust tiers (W-1): a hit you may not read comes back as a redacted stub (restricted: true, empty snippet, visible_to_agent_ids naming the agents that may use it) when your tier allows routing hints; documents outside your compartments never appear.",
       annotations: { readOnlyHint: true },
       inputSchema: {
         query: z.string().describe("Words to search for, e.g. 'denali tour pickup'."),
@@ -463,9 +463,9 @@ export function buildMcpServer(hub: Hub): McpServer {
         ),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const results = await hub.kbSearch({ query: args.query, limit: args.limit });
+        const results = await hub.kbSearch(agentFrom(extra), { query: args.query, limit: args.limit });
         const out = { results };
         return {
           content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],

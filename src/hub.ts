@@ -5,7 +5,7 @@ import type { RelayDb } from "./db/index.js";
 import * as s from "./db/schema.js";
 import { newId, type AgentIdentity } from "./store.js";
 
-export const PROTOCOL_VERSION = "0.6.0";
+export const PROTOCOL_VERSION = "0.7.0";
 
 /** KB paths are namespace/name: lowercase segments, at least one slash. */
 const KB_PATH_RE = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-_.]*)+$/;
@@ -786,7 +786,7 @@ export class Hub {
       visible = [];
     }
     const answers = await this.collectAnswers(agent);
-    const kb = await this.kbChangesSince(args.kb_cursor);
+    const kb = await this.kbChangesSince(agent, args.kb_cursor);
     const bossRow = await this.getBossRow();
     const bossIsLive = this.bossLive(bossRow);
     const result: CheckInResult = {
@@ -1753,12 +1753,37 @@ export class Hub {
   }
 
   /**
-   * The change feed behind check_in (KB-6). The cursor is the kb_versions
-   * serial sequence as a string. A caller with no cursor (or the legacy "0")
-   * establishes its baseline: no backlog, just the current sequence to diff
-   * against next time.
+   * Record that document content was served to an agent (Phase 6, W-1):
+   * one `kb.served` audit event per document. The W-1.9 dashboard derives
+   * each document's "exposed to" list from these events — a fact served
+   * to a cloud agent cannot be un-shared, so the record is the flag.
+   * Listings (paths/titles only) are not serves and are not recorded.
+   */
+  private async noteKbServes(
+    agent: AgentIdentity,
+    serves: { docId: string; path: string; categories: string[] }[],
+    via: "read" | "search" | "change_feed" | "task_ref",
+  ): Promise<void> {
+    for (const sv of serves) {
+      await this.audit(agent.agentId, "kb.served", sv.path, {
+        via,
+        document_id: sv.docId,
+        categories: sv.categories,
+      });
+    }
+  }
+
+  /**
+   * The change feed behind check_in (KB-6), filtered by the caller's
+   * visibility (Phase 6, W-1.3). The cursor is the kb_versions serial
+   * sequence as a string. A caller with no cursor (or the legacy "0")
+   * establishes its baseline: no backlog, just the current sequence to
+   * diff against next time. The cursor advances over hidden changes too
+   * — next_kb_cursor is always the global sequence — so a filtered feed
+   * never stalls and never leaks how many changes were hidden.
    */
   private async kbChangesSince(
+    agent: AgentIdentity,
     cursorStr?: string,
   ): Promise<{ changes: KbChangeView[]; nextCursor: string }> {
     const parsed =
@@ -1769,19 +1794,33 @@ export class Hub {
     if (parsed === null || parsed === 0) {
       return { changes: [], nextCursor: String(maxSeq) };
     }
+    const viewer = await this.viewerContext(agent.agentId);
     const rows = await this.db
       .select({
         path: s.kbDocuments.path,
         version: s.kbVersions.version,
         createdAt: s.kbVersions.createdAt,
         changedByAgentId: s.kbVersions.changedByAgentId,
+        docId: s.kbDocuments.id,
+        sensitivityTier: s.kbDocuments.sensitivityTier,
+        allowedAgents: s.kbDocuments.allowedAgents,
+        compartment: s.kbDocuments.compartment,
+        categories: s.kbDocuments.categories,
       })
       .from(s.kbVersions)
       .innerJoin(s.kbDocuments, eq(s.kbVersions.documentId, s.kbDocuments.id))
       .where(gt(s.kbVersions.id, parsed))
       .orderBy(asc(s.kbVersions.id));
+    const visible = rows.filter((r) => this.docVisibleTo(viewer, r));
+    if (visible.length > 0) {
+      await this.noteKbServes(
+        agent,
+        visible.map((r) => ({ docId: r.docId, path: r.path, categories: r.categories })),
+        "change_feed",
+      );
+    }
     return {
-      changes: rows.map((r) => ({
+      changes: visible.map((r) => ({
         path: r.path,
         version: r.version,
         updated_at: r.createdAt.toISOString(),
@@ -1791,43 +1830,79 @@ export class Hub {
     };
   }
 
-  /** Read one document by exact path, or list documents (optionally by prefix). */
-  async kbRead(args: { path?: string }): Promise<{ document: KbDocView | null; documents: KbDocSummary[] }> {
+  /**
+   * Read one document by exact path, or list documents (optionally by
+   * prefix) — filtered to what the caller may see (Phase 6, W-1.3). A
+   * document that exists but is not visible answers exactly as if it did
+   * not exist: kb_read never confirms a restricted document (routing
+   * hints live in kb_search, under the owner's stub policy).
+   */
+  async kbRead(
+    agent: AgentIdentity,
+    args: { path?: string },
+  ): Promise<{ document: KbDocView | null; documents: KbDocSummary[] }> {
+    const viewer = await this.viewerContext(agent.agentId);
     const path = args.path?.trim() || undefined;
     if (path) {
       const doc = await this.getKbDocByPath(path);
-      if (doc) return { document: kbDocToView(doc), documents: [] };
-      const listed = await this.listKbDocs(path);
+      if (doc && this.docVisibleTo(viewer, doc)) {
+        await this.noteKbServes(agent, [{ docId: doc.id, path: doc.path, categories: doc.categories }], "read");
+        return { document: kbDocToView(doc), documents: [] };
+      }
+      if (doc) {
+        throw new HubError("kb_not_found", `no KB document at or under path: ${path}`);
+      }
+      const listed = await this.listKbDocs(viewer, path);
       if (listed.length === 0) {
         throw new HubError("kb_not_found", `no KB document at or under path: ${path}`);
       }
       return { document: null, documents: listed };
     }
-    return { document: null, documents: await this.listKbDocs() };
+    return { document: null, documents: await this.listKbDocs(viewer) };
   }
 
-  private async listKbDocs(prefix?: string): Promise<KbDocSummary[]> {
+  private async listKbDocs(
+    viewer: { agentId: string; tier: number; compartments: string[] },
+    prefix?: string,
+  ): Promise<KbDocSummary[]> {
     const rows = await this.db.select().from(s.kbDocuments).orderBy(asc(s.kbDocuments.path));
-    return rows.filter((r) => !prefix || r.path.startsWith(prefix)).map(kbDocToSummary);
+    return rows
+      .filter((r) => (!prefix || r.path.startsWith(prefix)) && this.docVisibleTo(viewer, r))
+      .map(kbDocToSummary);
   }
 
-  /** Full-text search over title + body (KB-5, P0). Title terms weigh more
-   *  than body terms (the trigger stores title at weight A, body at B). */
-  async kbSearch(args: { query: string; limit?: number }): Promise<KbSearchHit[]> {
+  /**
+   * Full-text search over title + body (KB-5, P0), filtered by the
+   * caller's visibility (Phase 6, W-1.3). Title terms weigh more than
+   * body terms (the trigger stores title at weight A, body at B). A hit
+   * the caller may not read comes back as a redacted routing-hint stub
+   * (W-1.4) when the caller's tier allows stubs — path, title and the
+   * agents that may use it, never a snippet — and documents outside the
+   * caller's compartments never appear at all (W-1.5). Hidden-hit counts
+   * are never returned.
+   */
+  async kbSearch(agent: AgentIdentity, args: { query: string; limit?: number }): Promise<KbSearchHit[]> {
     const query = args.query.trim();
     if (!query) throw new HubError("kb_invalid_request", "a search query is required");
     const limit = Math.min(Math.max(args.limit ?? 10, 1), 50);
+    const settings = await this.getTrustSettings();
+    const viewer = await this.viewerContext(agent.agentId, settings);
+    const stubsAllowed = viewer.tier < DEFAULT_TRUST_TIER || settings.search_stubs_for_tier3;
+    // Over-fetch candidates: restricted hits are filtered or stubbed
+    // after ranking and must not eat the visible hits' slots.
+    const fetchLimit = Math.min(limit * 4, 200);
     const result = await this.db.execute(sql`
-      SELECT path, title, version, sensitivity_tier, allowed_agents, compartment, categories,
+      SELECT id, path, title, version, sensitivity_tier, allowed_agents, compartment, categories,
         ts_headline('english', body, websearch_to_tsquery('english', ${query}),
           'StartSel=<b>, StopSel=</b>, MaxFragments=2, MaxWords=24, MinWords=8') AS snippet,
         ts_rank(search_vector, websearch_to_tsquery('english', ${query})) AS rank
       FROM kb_documents
       WHERE search_vector @@ websearch_to_tsquery('english', ${query})
       ORDER BY rank DESC, path ASC
-      LIMIT ${limit}
+      LIMIT ${fetchLimit}
     `);
     const rows = result.rows as {
+      id: string;
       path: string;
       title: string;
       version: number;
@@ -1838,16 +1913,48 @@ export class Hub {
       snippet: string;
       rank: number | string;
     }[];
-    return rows.map((r) => ({
-      path: r.path,
-      title: r.title,
-      snippet: r.snippet,
-      version: r.version,
-      rank: Number(r.rank),
-      sensitivity_tier: r.sensitivity_tier,
-      compartment: r.compartment,
-      categories: r.categories,
-    }));
+    const hits: KbSearchHit[] = [];
+    const serves: { docId: string; path: string; categories: string[] }[] = [];
+    let contexts: { agentId: string; tier: number; compartments: string[] }[] | null = null;
+    for (const r of rows) {
+      if (hits.length >= limit) break;
+      const docLike = {
+        sensitivityTier: r.sensitivity_tier,
+        allowedAgents: r.allowed_agents,
+        compartment: r.compartment,
+      };
+      if (this.docVisibleTo(viewer, docLike)) {
+        hits.push({
+          path: r.path,
+          title: r.title,
+          snippet: r.snippet,
+          version: r.version,
+          rank: Number(r.rank),
+          sensitivity_tier: r.sensitivity_tier,
+          compartment: r.compartment,
+          categories: r.categories,
+        });
+        serves.push({ docId: r.id, path: r.path, categories: r.categories });
+      } else if (stubsAllowed && viewer.compartments.includes(r.compartment)) {
+        contexts ??= await this.allViewerContexts();
+        hits.push({
+          path: r.path,
+          title: r.title,
+          snippet: "",
+          version: r.version,
+          rank: Number(r.rank),
+          sensitivity_tier: r.sensitivity_tier,
+          compartment: r.compartment,
+          categories: r.categories,
+          restricted: true,
+          visible_to_agent_ids: contexts
+            .filter((c) => this.docVisibleTo(c, docLike))
+            .map((c) => c.agentId),
+        });
+      }
+    }
+    if (serves.length > 0) await this.noteKbServes(agent, serves, "search");
+    return hits;
   }
 
   /** Propose a create or update (KB-2). Nothing lands in the KB until the
