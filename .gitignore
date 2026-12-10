@@ -3,5 +3,6 @@ dist/
 .env
 data/
 backups/
+deploy/serve-config-backup.json
 *.log
 .DS_Store

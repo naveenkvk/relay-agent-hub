@@ -10,7 +10,9 @@ half), #4, #5, #8 and #10** — was picked up and **implemented in
 (#3 on the external VisionClaw dependency), #6 was already covered by
 TK-7 hop chains, #7 is the next-tranche candidate (needs merge
 semantics), and #9 is mostly covered with stuck-while-checking-in
-detection noted as the residual.
+detection noted as the residual. **W-3 (security hardening) was
+implemented Dec 9, 2026 — see [W-3](W3-SECURITY.md); protocol unchanged
+at 0.6.0. W-3.2 (secret rotation) is owner action, still to do.**
 
 | # | Idea | What it would do | In the PRD |
 | --- | --- | --- | --- |
@@ -74,3 +76,22 @@ Today the owner approvals page (`/owner/`) and the status page (`/spike/status`)
 | W-2.9 | **Auto-refresh** | The page updates every few seconds without a manual reload. |
 
 **In the PRD:** partly. NT-2 calls for an installable PWA dashboard and the stack names a React PWA; ST-1 and ST-2 cover per-agent status and last and next expected check-in, which W-2.6 would display. The readability changes themselves (plain-language cards, local times, risk badges, dark mode, summary strip, goal tree, filters, auto-refresh) are new.
+
+## W-3: Security hardening
+
+**Status (Dec 9, 2026): implemented — see [W-3](W3-SECURITY.md).**
+Protocol unchanged at 0.6.0; no agent-facing changes, no migration.
+W-3.2 is owner action (secret rotation) and is still to do.
+
+Dec 9, 2026 · Naveen
+
+The owner pages and the consent screen are the only places a password
+is typed, and they sit behind the same public Funnel as the agent
+endpoints. Four fixes, in order:
+
+| ID | Idea | What it would do |
+| --- | --- | --- |
+| W-3.1 | **Owner pages off the public port** | `/owner` and `/spike` move to their own Serve port (8443); 443 keeps the Funnel paths only. The app refuses them when the `Tailscale-Funnel-Request` header is present and requires `Tailscale-User-Login` to be the owner. |
+| W-3.2 | **Strong, separate secrets** | New 32+ character random `OWNER_PASSWORD`, plus separate random `OWNER_SESSION_SECRET`, `POSTGRES_PASSWORD` and `HERMES_TOKEN`. Owner step — see [W-3](W3-SECURITY.md#owner-steps-w-32). |
+| W-3.3 | **Stop password guessing** | `@fastify/rate-limit` on `/authorize/consent`, `/owner` and `/spike` (5 tries per 15 minutes per IP), a global lockout after 20 failures an hour that only the owner can clear, constant-time compares everywhere, every failed try logged to the audit timeline. |
+| W-3.4 | **Funnel on/off switch** | `deploy/funnel.sh on` / `off` / `status`, so Funnel is off when no cloud agent needs it. |

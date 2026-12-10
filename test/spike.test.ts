@@ -22,11 +22,18 @@ import type { RelayConfig } from "../src/config.js";
 const PORT = 34567;
 const HOOK_PORT = 34568;
 const BASE = `http://127.0.0.1:${PORT}`;
+const OWNER_PORT = PORT + 200;
+const OWNER_BASE = `http://127.0.0.1:${OWNER_PORT}`;
 const REDIRECT = "http://127.0.0.1:9999/callback";
 const HERMES_TOKEN = "test-hermes-token";
 const cfg: RelayConfig = {
   publicUrl: BASE,
   port: PORT,
+  ownerPort: OWNER_PORT,
+  // W-3 attempt/lockout limits are exercised in test/w3-security.test.ts;
+  // this suite makes many legitimate owner calls from one IP.
+  rateLimitMaxAttempts: 1000,
+  rateLimitLockoutThreshold: 1000,
   ownerPassword: "test-owner-password",
   hermesToken: HERMES_TOKEN,
   webhookUrl: `http://127.0.0.1:${HOOK_PORT}/hook`,
@@ -34,6 +41,7 @@ const cfg: RelayConfig = {
 };
 
 let app: FastifyInstance;
+let ownerApp: FastifyInstance;
 let pool: Pool;
 let clientId: string;
 let hookServer: Server;
@@ -153,11 +161,13 @@ beforeAll(async () => {
   pool = new PgPool({ connectionString: testUrl });
   // Clean slate so reruns against a persistent test database are deterministic.
   await pool.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-  ({ app } = await buildApp(cfg, { pool }));
+  ({ app, ownerApp } = await buildApp(cfg, { pool }));
   await app.listen({ port: PORT, host: "127.0.0.1" });
+  await ownerApp.listen({ port: OWNER_PORT, host: "127.0.0.1" });
 }, 60_000);
 
 afterAll(async () => {
+  await ownerApp.close();
   await app.close();
   hookServer.close();
 });
@@ -480,9 +490,9 @@ describe("Hermes REST API", () => {
 
 describe("status page", () => {
   it("requires the owner password and then shows agents, tasks and results", async () => {
-    const anon = await fetch(`${BASE}/spike/status`);
+    const anon = await fetch(`${OWNER_BASE}/spike/status`);
     expect(anon.status).toBe(401);
-    const res = await fetch(`${BASE}/spike/status`, {
+    const res = await fetch(`${OWNER_BASE}/spike/status`, {
       headers: { Authorization: `Basic ${Buffer.from(`owner:${cfg.ownerPassword}`).toString("base64")}` },
     });
     expect(res.status).toBe(200);

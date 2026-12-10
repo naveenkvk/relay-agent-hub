@@ -1,7 +1,9 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { RelayConfig } from "./config.js";
 import type { RelayStore } from "./db/store.js";
+import type { Hub } from "./hub.js";
+import { AuthGuard, clientIp, safeEqual } from "./auth-guard.js";
 import { newId, newSecret, type OAuthClient, type TokenRecord } from "./store.js";
 
 /**
@@ -32,12 +34,6 @@ export interface AuthInfo {
 
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-}
-
-function safeEqual(a: string, b: string): boolean {
-  const ba = Buffer.from(a);
-  const bb = Buffer.from(b);
-  return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
 function pkceChallenge(verifier: string): string {
@@ -108,7 +104,13 @@ function tokenResponse(access: TokenRecord, refresh: TokenRecord) {
   };
 }
 
-export function registerOAuth(app: FastifyInstance, cfg: RelayConfig, store: RelayStore) {
+export function registerOAuth(
+  app: FastifyInstance,
+  cfg: RelayConfig,
+  store: RelayStore,
+  hub: Hub,
+  authGuard: AuthGuard,
+) {
   const issuer = cfg.publicUrl;
   const resource = `${cfg.publicUrl}/mcp`;
 
@@ -205,11 +207,43 @@ ${hidden("resource", q.resource)}
     return reply.type("text/html").send(html);
   });
 
-  app.post("/authorize/consent", async (req, reply) => {
-    const b = (req.body ?? {}) as Record<string, string | undefined>;
-    if (!b.password || !safeEqual(b.password, cfg.ownerPassword)) {
-      return oauthError(reply, 403, "access_denied", "wrong owner password");
-    }
+  // W-3.3: the consent screen is the one public place a password is typed,
+  // so it gets its own per-IP attempt limit (5 per 15 min by default).
+  // Every failed try is also counted toward the global lockout and logged
+  // to the audit timeline.
+  app.post(
+    "/authorize/consent",
+    {
+      config: {
+        rateLimit: {
+          max: cfg.rateLimitMaxAttempts ?? 5,
+          timeWindow: (cfg.rateLimitWindowMinutes ?? 15) * 60_000,
+        },
+      },
+    },
+    async (req, reply) => {
+      const b = (req.body ?? {}) as Record<string, string | undefined>;
+      if (!b.password || !safeEqual(b.password, cfg.ownerPassword)) {
+        const tripped = authGuard.recordFailure();
+        await hub.logAuthEvent("auth.failed_login", "authorize/consent", {
+          ip: clientIp(req),
+          locked: authGuard.isLocked(),
+        });
+        if (tripped) {
+          await hub.logAuthEvent("auth.lockout_activated", "authorize/consent", {
+            failures_in_window: authGuard.failuresInWindow(),
+          });
+        }
+        if (authGuard.isLocked()) {
+          return oauthError(
+            reply,
+            429,
+            "temporarily_unavailable",
+            "too many failed owner logins — locked until the owner clears it on the owner page",
+          );
+        }
+        return oauthError(reply, 403, "access_denied", "wrong owner password");
+      }
     const client = b.client_id ? await store.getClient(b.client_id) : undefined;
     if (!client || !b.redirect_uri || !client.redirect_uris.includes(b.redirect_uri) || !b.code_challenge) {
       return oauthError(reply, 400, "invalid_request", "consent parameters no longer valid — restart the connection");

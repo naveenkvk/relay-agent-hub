@@ -22,11 +22,18 @@ import type { RelayConfig } from "../src/config.js";
 const PORT = 34587;
 const HOOK_PORT = 34588;
 const BASE = `http://127.0.0.1:${PORT}`;
+const OWNER_PORT = PORT + 200;
+const OWNER_BASE = `http://127.0.0.1:${OWNER_PORT}`;
 const REDIRECT = "http://127.0.0.1:9999/callback";
 const HERMES_TOKEN = "test-hermes-token";
 const cfg: RelayConfig = {
   publicUrl: BASE,
   port: PORT,
+  ownerPort: OWNER_PORT,
+  // W-3 attempt/lockout limits are exercised in test/w3-security.test.ts;
+  // this suite makes many legitimate owner calls from one IP.
+  rateLimitMaxAttempts: 1000,
+  rateLimitLockoutThreshold: 1000,
   ownerPassword: "test-owner-password",
   hermesToken: HERMES_TOKEN,
   webhookUrl: `http://127.0.0.1:${HOOK_PORT}/hook`,
@@ -40,6 +47,7 @@ const OWNER_AUTH = {
 const REST_AUTH = { Authorization: `Bearer ${HERMES_TOKEN}`, "Content-Type": "application/json" };
 
 let app: FastifyInstance;
+let ownerApp: FastifyInstance;
 let pool: Pool;
 let clientId: string;
 let hookServer: Server;
@@ -137,7 +145,7 @@ async function waitFor(pred: () => boolean | Promise<boolean>, what: string, ms 
 }
 
 async function ownerDecide(id: string, decision: "approved" | "denied"): Promise<void> {
-  const res = await fetch(`${BASE}/owner/decide`, {
+  const res = await fetch(`${OWNER_BASE}/owner/decide`, {
     method: "POST",
     headers: { ...OWNER_AUTH, "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ id, decision }),
@@ -187,8 +195,9 @@ beforeAll(async () => {
   url.pathname = "/relay_test_phase3";
   pool = new PgPool({ connectionString: url.toString() });
   await pool.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-  ({ app } = await buildApp(cfg, { pool }));
+  ({ app, ownerApp } = await buildApp(cfg, { pool }));
   await app.listen({ port: PORT, host: "127.0.0.1" });
+  await ownerApp.listen({ port: OWNER_PORT, host: "127.0.0.1" });
 
   const res = await fetch(`${BASE}/register`, {
     method: "POST",
@@ -206,6 +215,7 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(async () => {
+  await ownerApp.close();
   await app.close();
   hookServer.close();
 });
@@ -268,7 +278,7 @@ describe("propose → curate → read lifecycle", () => {
       expect(rejectByB.errorCode).toBe("not_curator");
 
       // The status page lists the pending proposal.
-      const status = await fetch(`${BASE}/spike/status`, { headers: OWNER_AUTH });
+      const status = await fetch(`${OWNER_BASE}/spike/status`, { headers: OWNER_AUTH });
       const statusHtml = await status.text();
       expect(statusHtml).toContain("Pending KB proposals");
       expect(statusHtml).toContain(path);
@@ -404,7 +414,7 @@ describe("owner-only namespaces (KB-7)", () => {
       expect(rows2[0].approval_id).toBe(approvalId);
 
       // The request is in the owner's queue; the owner approves it there.
-      const page = await fetch(`${BASE}/owner/`, { headers: OWNER_AUTH });
+      const page = await fetch(`${OWNER_BASE}/owner/`, { headers: OWNER_AUTH });
       expect(await page.text()).toContain(path);
       await ownerDecide(approvalId, "approved");
 

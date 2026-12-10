@@ -870,6 +870,15 @@ export class Hub {
     });
   }
 
+  /**
+   * Owner-visible audit entry for an authentication event (W-3.3): every
+   * failed owner login is logged to the audit timeline the owner sees on
+   * /spike/status, so password guessing leaves a trace.
+   */
+  async logAuthEvent(action: string, target: string, detail?: Record<string, unknown>): Promise<void> {
+    await this.audit("owner", action, target, detail);
+  }
+
   /** Recent audit events for the owner's timeline (newest first). */
   async listAuditEvents(limit = 50): Promise<AuditEventView[]> {
     const rows = await this.db

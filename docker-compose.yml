@@ -29,6 +29,10 @@ services:
       # Localhost only — Tailscale Serve/Funnel proxy to it. Do not publish
       # this port on your router or LAN firewall.
       - "127.0.0.1:3000:3000"
+      # W-3.1: the owner pages (/owner, /spike) listen on their own port.
+      # Tailscale Serve mounts them tailnet-only from here; Funnel never
+      # points at this port. Localhost only, same as above.
+      - "127.0.0.1:8443:8443"
 
   # Optional nightly backups (Phase 4). NOT started by default — enable
   # with: docker compose --profile backup up -d

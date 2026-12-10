@@ -21,11 +21,18 @@ import { relativeTime } from "../src/ui.js";
 const PORT = 34607;
 const HOOK_PORT = 34608;
 const BASE = `http://127.0.0.1:${PORT}`;
+const OWNER_PORT = PORT + 200;
+const OWNER_BASE = `http://127.0.0.1:${OWNER_PORT}`;
 const REDIRECT = "http://127.0.0.1:9999/callback";
 const HERMES_TOKEN = "test-hermes-token";
 const cfg: RelayConfig = {
   publicUrl: BASE,
   port: PORT,
+  ownerPort: OWNER_PORT,
+  // W-3 attempt/lockout limits are exercised in test/w3-security.test.ts;
+  // this suite makes many legitimate owner calls from one IP.
+  rateLimitMaxAttempts: 1000,
+  rateLimitLockoutThreshold: 1000,
   ownerPassword: "test-owner-password",
   hermesToken: HERMES_TOKEN,
   webhookUrl: `http://127.0.0.1:${HOOK_PORT}/hook`,
@@ -39,6 +46,7 @@ const OWNER_AUTH = {
 const REST_AUTH = { Authorization: `Bearer ${HERMES_TOKEN}`, "Content-Type": "application/json" };
 
 let app: FastifyInstance;
+let ownerApp: FastifyInstance;
 let pool: Pool;
 let clientId: string;
 let hookServer: Server;
@@ -127,7 +135,7 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
 }
 
 async function ownerForm(path: string, fields: Record<string, string>): Promise<void> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await fetch(`${OWNER_BASE}${path}`, {
     method: "POST",
     headers: { ...OWNER_AUTH, "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(fields),
@@ -185,8 +193,9 @@ beforeAll(async () => {
   url.pathname = "/relay_test_phase5";
   pool = new PgPool({ connectionString: url.toString() });
   await pool.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-  ({ app } = await buildApp(cfg, { pool }));
+  ({ app, ownerApp } = await buildApp(cfg, { pool }));
   await app.listen({ port: PORT, host: "127.0.0.1" });
+  await ownerApp.listen({ port: OWNER_PORT, host: "127.0.0.1" });
 
   const res = await fetch(`${BASE}/register`, {
     method: "POST",
@@ -204,6 +213,7 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(async () => {
+  await ownerApp.close();
   await app.close();
   hookServer.close();
 });
@@ -234,7 +244,7 @@ describe("approval rules (AP-5, wishlist #4)", () => {
     try {
       // The owner sets the rule through the owner page form.
       await ownerForm("/owner/rules", { agent_id: "muse", category: "low-risk-email", enabled: "1" });
-      const ownerPage = await (await fetch(`${BASE}/owner/`, { headers: OWNER_AUTH })).text();
+      const ownerPage = await (await fetch(`${OWNER_BASE}/owner/`, { headers: OWNER_AUTH })).text();
       expect(ownerPage).toContain("low-risk-email");
 
       // Exact match → auto-approved, hash-bound, flagged as auto.
@@ -306,7 +316,7 @@ describe("approval rules (AP-5, wishlist #4)", () => {
       expect(afterDisable.structured!.status).toBe("pending");
 
       // The auto-approval is in the audit timeline on the status page.
-      const status = await (await fetch(`${BASE}/spike/status`, { headers: OWNER_AUTH })).text();
+      const status = await (await fetch(`${OWNER_BASE}/spike/status`, { headers: OWNER_AUTH })).text();
       expect(status).toContain("approval.auto_approved");
       const { rows } = await pool.query("SELECT action FROM audit_events WHERE action = 'approval.auto_approved'");
       expect(rows).toHaveLength(1);
@@ -345,7 +355,7 @@ describe("audit & replay (wishlist #5)", () => {
       // The original now points at the clone, in the DB and on the status page.
       const { rows } = await pool.query("SELECT replayed_as FROM tasks WHERE id = $1", [originalId]);
       expect(rows[0].replayed_as).toBe(replay.structured!.id);
-      const status = await (await fetch(`${BASE}/spike/status`, { headers: OWNER_AUTH })).text();
+      const status = await (await fetch(`${OWNER_BASE}/spike/status`, { headers: OWNER_AUTH })).text();
       expect(status).toContain("task.replayed");
       expect(status).toContain(`replayed as ${replay.structured!.id as string}`);
 
@@ -552,7 +562,7 @@ describe("friendlier owner pages (W-2)", () => {
         action_payload: "send a payment of $50 to Dana, then delete the draft file",
       });
       expect(asked.isError).toBeFalsy();
-      const html = await (await fetch(`${BASE}/owner/`, { headers: OWNER_AUTH })).text();
+      const html = await (await fetch(`${OWNER_BASE}/owner/`, { headers: OWNER_AUTH })).text();
       // W-2.1 plain-language lead + payload behind the toggle.
       expect(html).toContain("Muse wants to: Send the payment and delete the draft?");
       expect(html).toContain("<summary>Show details</summary>");
@@ -601,7 +611,7 @@ describe("friendlier owner pages (W-2)", () => {
         longId,
       ]);
 
-      const html = await (await fetch(`${BASE}/spike/status`, { headers: OWNER_AUTH })).text();
+      const html = await (await fetch(`${OWNER_BASE}/spike/status`, { headers: OWNER_AUTH })).text();
       // W-2.5 summary strip.
       expect(html).toContain("summary-strip");
       expect(html).toContain("agents online");
