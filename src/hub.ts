@@ -5,7 +5,7 @@ import type { RelayDb } from "./db/index.js";
 import * as s from "./db/schema.js";
 import { newId, type AgentIdentity } from "./store.js";
 
-export const PROTOCOL_VERSION = "0.6.0";
+export const PROTOCOL_VERSION = "0.7.0";
 
 /** KB paths are namespace/name: lowercase segments, at least one slash. */
 const KB_PATH_RE = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-_.]*)+$/;
@@ -30,6 +30,8 @@ export type TaskView = {
   /** Replay links (Phase 5): the finished task this clones / its latest clone. */
   replay_of: string | null;
   replayed_as: string | null;
+  /** KB references (Phase 6, W-1.6): attached document paths, or null. */
+  kb_refs: string[] | null;
   created_at: string;
   completed_at: string | null;
 }
@@ -87,6 +89,11 @@ export type KbDocView = {
   body: string;
   version: number;
   trust: string;
+  /** Trust fields (Phase 6, W-1.2/W-1.5): who may see this document. */
+  sensitivity_tier: number;
+  allowed_agents: string[];
+  compartment: string;
+  categories: string[];
   updated_by_agent_id: string;
   created_at: string;
   updated_at: string;
@@ -97,6 +104,10 @@ export type KbDocSummary = {
   title: string;
   version: number;
   trust: string;
+  sensitivity_tier: number;
+  allowed_agents: string[];
+  compartment: string;
+  categories: string[];
   updated_by_agent_id: string;
   updated_at: string;
 }
@@ -107,6 +118,18 @@ export type KbSearchHit = {
   snippet: string;
   version: number;
   rank: number;
+  /** Trust fields (Phase 6, W-1.2): the hit document's own visibility data. */
+  sensitivity_tier: number;
+  compartment: string;
+  categories: string[];
+  /**
+   * Routing hints (Phase 6, W-1.4): true when the hit is a redacted stub —
+   * the caller may not read this document, so the snippet is empty and
+   * `visible_to_agent_ids` names the agents that may use it instead.
+   * Absent (undefined) on ordinary hits.
+   */
+  restricted?: boolean;
+  visible_to_agent_ids?: string[];
 }
 
 export type KbProposalKind = "create" | "update";
@@ -120,6 +143,11 @@ export type KbProposalView = {
   title: string;
   body: string;
   base_version: number | null;
+  /** Trust fields (Phase 6, W-1.2/W-1.5): what the document will carry once applied. */
+  sensitivity_tier: number;
+  allowed_agents: string[];
+  compartment: string;
+  categories: string[];
   status: KbProposalStatus;
   decided_by_agent_id: string | null;
   decision_note: string | null;
@@ -187,6 +215,139 @@ const WAKE_SEED_DEFAULTS: Record<string, { wakeMode: WakeMode; expectedCadenceMi
   duet: { wakeMode: "background", expectedCadenceMinutes: null },
   hermes: { wakeMode: "local", expectedCadenceMinutes: null },
 };
+
+// --- Trust tiers and compartments (Phase 6, W-1) ---
+
+/**
+ * Seed trust tiers by agent id (W-1.1, owner-confirmed Dec 9, 2026):
+ * hermes 1 (self-hosted, most trusted), chatgpt/claude 2 (Dots and Duet;
+ * the pre-rename ids dots/duet keep the same tier), muse 3. Lower number
+ * = more trusted. A tier stored on the agent row (owner-set) wins over
+ * the seed; an agent with neither resolves to DEFAULT_TRUST_TIER.
+ */
+export const AGENT_TIER_DEFAULTS: Record<string, number> = {
+  hermes: 1,
+  chatgpt: 2,
+  claude: 2,
+  dots: 2,
+  duet: 2,
+  muse: 3,
+};
+
+/** The least-trusted tier: what an unknown agent resolves to (fail closed). */
+export const DEFAULT_TRUST_TIER = 3;
+
+/** Valid tier range in v1 (W-1 plan): 1 = most trusted / most restricted. */
+export const TRUST_TIERS = [1, 2, 3] as const;
+
+/** The two KB compartments (W-1.5). Reads never cross compartments. */
+export const KB_COMPARTMENTS = ["personal", "work"] as const;
+export type KbCompartment = (typeof KB_COMPARTMENTS)[number];
+
+/** Category tags the combination guard watches (W-1.7). */
+export const SENSITIVE_CATEGORIES = ["travel", "location", "routine", "people"] as const;
+
+/** people/ facts are name + relationship + context only (W-1.8): the lint cap. */
+export const PEOPLE_BODY_MAX_CHARS = 2000;
+
+const PEOPLE_EMAIL_RE = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/;
+const PEOPLE_PHONE_RE = /(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/;
+const PEOPLE_ADDRESS_RE =
+  /\b\d{1,6}\s+(?:[A-Za-z0-9.'-]+\s+){0,3}(?:street|st|road|rd|avenue|ave|boulevard|blvd|drive|dr|lane|ln|court|ct|way|place|pl)\b/i;
+
+/**
+ * The people/ lint (W-1.8): people facts are limited to name, relationship
+ * and context regardless of what an agent proposes, so contact details and
+ * addresses never enter the KB through a people/ document. Heuristic by
+ * design — the curator's review is the backstop — and every rejection
+ * names the rule it tripped.
+ */
+function lintPeopleBody(body: string): void {
+  const rule = "people/ facts are limited to name, relationship and context (W-1.8)";
+  if (body.length > PEOPLE_BODY_MAX_CHARS) {
+    throw new HubError(
+      "kb_invalid_request",
+      `${rule}: the body is ${body.length} characters, over the ${PEOPLE_BODY_MAX_CHARS}-character cap`,
+    );
+  }
+  if (PEOPLE_EMAIL_RE.test(body)) {
+    throw new HubError("kb_invalid_request", `${rule}: the body contains an email address`);
+  }
+  if (PEOPLE_PHONE_RE.test(body)) {
+    throw new HubError("kb_invalid_request", `${rule}: the body contains a phone number`);
+  }
+  if (PEOPLE_ADDRESS_RE.test(body)) {
+    throw new HubError("kb_invalid_request", `${rule}: the body contains a street address`);
+  }
+}
+
+/**
+ * The W-1 knobs the owner sets on the owner page. Stored as one JSON row
+ * in relay_settings (key "trust"); anything absent falls back to these
+ * defaults. Compartments default per agent: hermes (local curator) sees
+ * both compartments; every other agent is personal-only until the owner
+ * assigns more (W-1.5).
+ */
+export type TrustSettings = {
+  /** Routing-hint stubs in kb_search for tier-3 callers (default off, W-1.4). */
+  search_stubs_for_tier3: boolean;
+  /** Distinct sensitive-category docs served in 24h that trip the guard (W-1.7). */
+  guard_threshold: number;
+  /** Agents the combination guard never flags. */
+  guard_exempt_agents: string[];
+  /** Per-agent compartment assignments, overriding the defaults. */
+  agent_compartments: Record<string, string[]>;
+}
+
+export const DEFAULT_TRUST_SETTINGS: TrustSettings = {
+  search_stubs_for_tier3: false,
+  guard_threshold: 3,
+  guard_exempt_agents: [],
+  agent_compartments: {},
+};
+
+/** One agent's trust picture, for the owner page and the W-1.9 view. */
+export type AgentTrustView = {
+  agent_id: string;
+  label: string;
+  trust_tier: number;
+  compartments: string[];
+}
+
+/** The W-1.9 dashboard data: what each agent can see, and what each doc has been exposed to. */
+export type TrustDashboard = {
+  settings: TrustSettings;
+  agents: (AgentTrustView & {
+    /** Visible document counts grouped by the documents' sensitivity tier. */
+    visible_by_tier: { sensitivity_tier: number; count: number }[];
+    visible_count: number;
+  })[];
+  documents: {
+    path: string;
+    title: string;
+    sensitivity_tier: number;
+    compartment: string;
+    categories: string[];
+    allowed_agents: string[];
+    /** Agents this document's content has been served to (audit-derived). */
+    exposed_to: string[];
+  }[];
+}
+
+/** A KB document body embedded into a task at claim time (W-1.6). */
+export type KbContextEntry = {
+  path: string;
+  title: string;
+  body: string;
+  version: number;
+}
+
+/** claim_task's return: the task view plus its resolved KB context (W-1.6). */
+export type ClaimTaskView = TaskView & {
+  kb_context: KbContextEntry[];
+  /** Attached refs the claimer may not see (or that do not exist): named, never embedded. */
+  kb_refs_withheld: string[];
+}
 
 // --- Wishlist tranche (Phase 5) ---
 
@@ -281,7 +442,8 @@ export class HubError extends Error {
       | "not_curator"
       | "task_not_done"
       | "agent_capped"
-      | "approval_rule_invalid",
+      | "approval_rule_invalid"
+      | "trust_invalid",
     message: string,
   ) {
     super(message);
@@ -328,6 +490,10 @@ function kbDocToView(row: KbDocRow): KbDocView {
     body: row.body,
     version: row.version,
     trust: row.trust,
+    sensitivity_tier: row.sensitivityTier,
+    allowed_agents: row.allowedAgents,
+    compartment: row.compartment,
+    categories: row.categories,
     updated_by_agent_id: row.updatedByAgentId,
     created_at: row.createdAt.toISOString(),
     updated_at: row.updatedAt.toISOString(),
@@ -340,6 +506,10 @@ function kbDocToSummary(row: KbDocRow): KbDocSummary {
     title: row.title,
     version: row.version,
     trust: row.trust,
+    sensitivity_tier: row.sensitivityTier,
+    allowed_agents: row.allowedAgents,
+    compartment: row.compartment,
+    categories: row.categories,
     updated_by_agent_id: row.updatedByAgentId,
     updated_at: row.updatedAt.toISOString(),
   };
@@ -354,6 +524,10 @@ function kbProposalToView(row: KbProposalRow, resultingVersion: number | null = 
     title: row.title,
     body: row.body,
     base_version: row.baseVersion,
+    sensitivity_tier: row.sensitivityTier ?? AGENT_TIER_DEFAULTS[row.agentId] ?? DEFAULT_TRUST_TIER,
+    allowed_agents: row.allowedAgents,
+    compartment: row.compartment,
+    categories: row.categories,
     status: row.status as KbProposalStatus,
     decided_by_agent_id: row.decidedByAgentId,
     decision_note: row.decisionNote,
@@ -363,6 +537,30 @@ function kbProposalToView(row: KbProposalRow, resultingVersion: number | null = 
     created_at: row.createdAt.toISOString(),
     decided_at: row.decidedAt?.toISOString() ?? null,
   };
+}
+
+function isTrustTier(n: unknown): n is number {
+  return typeof n === "number" && Number.isInteger(n) && (TRUST_TIERS as readonly number[]).includes(n);
+}
+
+function isCompartment(v: unknown): v is KbCompartment {
+  return typeof v === "string" && (KB_COMPARTMENTS as readonly string[]).includes(v);
+}
+
+/** Trim, drop empties, dedupe — for agent-id and category lists. */
+function cleanStringList(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item !== "string") continue;
+    const t = item.trim().toLowerCase();
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+function cleanCompartments(v: unknown): string[] {
+  return cleanStringList(v).filter(isCompartment);
 }
 
 export function isOwnerOnlyPath(path: string): boolean {
@@ -386,6 +584,7 @@ function toView(row: TaskRow): TaskView {
     hop_count: row.hopCount,
     replay_of: row.replayOf,
     replayed_as: row.replayedAs,
+    kb_refs: row.kbRefs,
     created_at: row.createdAt.toISOString(),
     completed_at: row.completedAt?.toISOString() ?? null,
   };
@@ -618,7 +817,7 @@ export class Hub {
       visible = [];
     }
     const answers = await this.collectAnswers(agent);
-    const kb = await this.kbChangesSince(args.kb_cursor);
+    const kb = await this.kbChangesSince(agent, args.kb_cursor);
     const bossRow = await this.getBossRow();
     const bossIsLive = this.bossLive(bossRow);
     const result: CheckInResult = {
@@ -667,6 +866,7 @@ export class Hub {
       parentTaskId?: string;
       goalId?: string;
       planApprovalId?: string;
+      kbRefs?: string[];
     },
   ): Promise<TaskView> {
     // Delegation chain (TK-4, TK-10): hop_count is server-computed from
@@ -711,6 +911,9 @@ export class Hub {
       hopCount,
       replayOf: null,
       replayedAs: null,
+      // Need-to-know context (Phase 6, W-1.6): attached KB paths, resolved
+      // against the claimer's visibility at claim time — never at create.
+      kbRefs: args.kbRefs && args.kbRefs.length > 0 ? cleanStringList(args.kbRefs) : null,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -769,7 +972,7 @@ export class Hub {
     );
   }
 
-  async claimTask(agent: AgentIdentity, taskId: string): Promise<TaskView> {
+  async claimTask(agent: AgentIdentity, taskId: string): Promise<ClaimTaskView> {
     await this.releaseExpiredLeases();
     const task = await this.getTask(taskId);
     if (!task) throw new HubError("task_not_found", `no such task: ${taskId}`);
@@ -788,7 +991,7 @@ export class Hub {
         .update(s.tasks)
         .set({ leaseExpiresAt, updatedAt: new Date() })
         .where(eq(s.tasks.id, taskId));
-      return toView({ ...task, leaseExpiresAt });
+      return this.withKbContext(agent, { ...task, leaseExpiresAt });
     }
     if (task.assigneeAgentId !== null && task.assigneeAgentId !== agent.agentId) {
       throw new HubError("task_assigned_to_other", `task ${taskId} is assigned to ${task.assigneeAgentId}`);
@@ -801,7 +1004,36 @@ export class Hub {
     if (updated.length === 0) {
       throw new HubError("task_claimed_by_other", `task ${taskId} was just claimed by another agent`);
     }
-    return toView(updated[0]);
+    return this.withKbContext(agent, updated[0]);
+  }
+
+  /**
+   * Resolve a claimed task's KB references for its claimer (Phase 6,
+   * W-1.6): the bodies of the refs the claimer may see are embedded as
+   * kb_context (and recorded as serves); every other ref — restricted or
+   * nonexistent — is named in kb_refs_withheld, never embedded, so the
+   * boss learns the routing failed instead of the assignee silently
+   * working without context.
+   */
+  private async withKbContext(agent: AgentIdentity, task: TaskRow): Promise<ClaimTaskView> {
+    const view = toView(task);
+    const refs = task.kbRefs ?? [];
+    if (refs.length === 0) return { ...view, kb_context: [], kb_refs_withheld: [] };
+    const viewer = await this.viewerContext(agent.agentId);
+    const context: KbContextEntry[] = [];
+    const withheld: string[] = [];
+    const serves: { docId: string; path: string; categories: string[] }[] = [];
+    for (const ref of refs) {
+      const doc = await this.getKbDocByPath(ref);
+      if (doc && this.docVisibleTo(viewer, doc)) {
+        context.push({ path: doc.path, title: doc.title, body: doc.body, version: doc.version });
+        serves.push({ docId: doc.id, path: doc.path, categories: doc.categories });
+      } else {
+        withheld.push(ref);
+      }
+    }
+    if (serves.length > 0) await this.noteKbServes(agent, serves, "task_ref");
+    return { ...view, kb_context: context, kb_refs_withheld: withheld };
   }
 
   async postResult(
@@ -841,6 +1073,181 @@ export class Hub {
     });
     this.fireWebhook("task.completed", toView({ ...task, status: "done", resultSummary: summary, resultByAgentId: agent.agentId, completedAt: now }));
     return { ok: true, recorded_at: now.toISOString() };
+  }
+
+  // --- Trust tiers and compartments (Phase 6, W-1) ---
+  //
+  // One visibility predicate (docVisibleTo) decides every KB read:
+  // kb_read, kb_search and the check-in change feed all filter through
+  // it, on the MCP tools and the Hermes REST API alike, because both
+  // transports call these same Hub methods. Tiers and compartments are
+  // owner-controlled data (the owner page); no agent-facing surface can
+  // change them.
+
+  /** Effective trust tier for an agent: the owner-set row value wins,
+   *  then the seed default, then the least-trusted tier (fail closed). */
+  async agentTrustTier(agentId: string): Promise<number> {
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, agentId));
+    return row?.trustTier ?? AGENT_TIER_DEFAULTS[agentId] ?? DEFAULT_TRUST_TIER;
+  }
+
+  /** The W-1 owner settings, merged over the defaults. */
+  async getTrustSettings(): Promise<TrustSettings> {
+    const [row] = await this.db.select().from(s.relaySettings).where(eq(s.relaySettings.key, "trust"));
+    const raw = (row?.value ?? {}) as Partial<TrustSettings>;
+    const compartments: Record<string, string[]> = {};
+    if (raw.agent_compartments && typeof raw.agent_compartments === "object") {
+      for (const [agentId, list] of Object.entries(raw.agent_compartments)) {
+        const cleaned = cleanCompartments(list);
+        if (cleaned.length > 0) compartments[agentId] = cleaned;
+      }
+    }
+    return {
+      search_stubs_for_tier3: raw.search_stubs_for_tier3 === true,
+      guard_threshold:
+        typeof raw.guard_threshold === "number" && Number.isInteger(raw.guard_threshold) && raw.guard_threshold >= 1
+          ? raw.guard_threshold
+          : DEFAULT_TRUST_SETTINGS.guard_threshold,
+      guard_exempt_agents: cleanStringList(raw.guard_exempt_agents),
+      agent_compartments: compartments,
+    };
+  }
+
+  /** Owner-only: replace the given trust settings (owner page forms). */
+  async setTrustSettings(patch: Partial<TrustSettings>): Promise<TrustSettings> {
+    const current = await this.getTrustSettings();
+    const next: TrustSettings = {
+      search_stubs_for_tier3:
+        patch.search_stubs_for_tier3 !== undefined ? patch.search_stubs_for_tier3 === true : current.search_stubs_for_tier3,
+      guard_threshold:
+        patch.guard_threshold !== undefined &&
+        Number.isInteger(patch.guard_threshold) &&
+        patch.guard_threshold >= 1
+          ? patch.guard_threshold
+          : current.guard_threshold,
+      guard_exempt_agents:
+        patch.guard_exempt_agents !== undefined ? cleanStringList(patch.guard_exempt_agents) : current.guard_exempt_agents,
+      agent_compartments: patch.agent_compartments !== undefined ? patch.agent_compartments : current.agent_compartments,
+    };
+    // Re-run the merged result through the same sanitation as a read.
+    const sanitized: TrustSettings = {
+      ...next,
+      agent_compartments: Object.fromEntries(
+        Object.entries(next.agent_compartments)
+          .map(([agentId, list]) => [agentId, cleanCompartments(list)] as const)
+          .filter(([, list]) => list.length > 0),
+      ),
+    };
+    await this.db
+      .insert(s.relaySettings)
+      .values({ key: "trust", value: sanitized, updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: s.relaySettings.key,
+        set: { value: sanitized, updatedAt: new Date() },
+      });
+    await this.audit("owner", "trust.settings_updated", "trust", { ...sanitized });
+    return sanitized;
+  }
+
+  /**
+   * Compartments an agent may read (W-1.5): the owner's assignment when
+   * one exists, else the default — the local curator sees both
+   * compartments, every other agent is personal-only.
+   */
+  async agentCompartments(agentId: string, settings?: TrustSettings): Promise<string[]> {
+    const st = settings ?? (await this.getTrustSettings());
+    const assigned = st.agent_compartments[agentId];
+    if (assigned && assigned.length > 0) return assigned;
+    return agentId === CURATOR_AGENT_ID ? [...KB_COMPARTMENTS] : ["personal"];
+  }
+
+  /** Owner-only: set one agent's trust tier (W-1.1). */
+  async setAgentTrustTier(agentId: string, tier: number): Promise<AgentTrustView> {
+    const id = agentId.trim();
+    if (!id) throw new HubError("trust_invalid", "agent_id is required to set a trust tier");
+    if (!isTrustTier(tier)) {
+      throw new HubError(
+        "trust_invalid",
+        `trust_tier must be one of ${TRUST_TIERS.join(", ")} (1 = most trusted, ${DEFAULT_TRUST_TIER} = least)`,
+      );
+    }
+    await this.db
+      .insert(s.agents)
+      .values({ id, label: id, trustTier: tier })
+      .onConflictDoUpdate({ target: s.agents.id, set: { trustTier: tier } });
+    await this.audit("owner", "agent.trust_tier_set", id, { trust_tier: tier });
+    const [view] = (await this.listAgentTrust()).filter((v) => v.agent_id === id);
+    return view;
+  }
+
+  /** Owner-only: set one agent's compartment assignment (W-1.5). An empty
+   *  list clears the assignment, restoring the default. */
+  async setAgentCompartments(agentId: string, compartments: string[]): Promise<AgentTrustView> {
+    const id = agentId.trim();
+    if (!id) throw new HubError("trust_invalid", "agent_id is required to set compartments");
+    const cleaned = cleanCompartments(compartments);
+    const settings = await this.getTrustSettings();
+    const map = { ...settings.agent_compartments };
+    if (cleaned.length > 0) map[id] = cleaned;
+    else delete map[id];
+    await this.setTrustSettings({ agent_compartments: map });
+    const [view] = (await this.listAgentTrust()).filter((v) => v.agent_id === id);
+    return view;
+  }
+
+  /** Every known agent (agents table ∪ tier seeds) with its tier and compartments. */
+  async listAgentTrust(): Promise<AgentTrustView[]> {
+    const contexts = await this.allViewerContexts();
+    const rows = await this.db.select().from(s.agents);
+    const labels = new Map(rows.map((r) => [r.id, r.label]));
+    return contexts.map((c) => ({
+      agent_id: c.agentId,
+      label: labels.get(c.agentId) ?? c.agentId,
+      trust_tier: c.tier,
+      compartments: c.compartments,
+    }));
+  }
+
+  /** The visibility context for one caller: tier + compartments. */
+  private async viewerContext(
+    agentId: string,
+    settings?: TrustSettings,
+  ): Promise<{ agentId: string; tier: number; compartments: string[] }> {
+    const st = settings ?? (await this.getTrustSettings());
+    return {
+      agentId,
+      tier: await this.agentTrustTier(agentId),
+      compartments: await this.agentCompartments(agentId, st),
+    };
+  }
+
+  /** Viewer contexts for every known agent — routing hints (W-1.4) need
+   *  to know who *could* see a restricted document. */
+  private async allViewerContexts(): Promise<{ agentId: string; tier: number; compartments: string[] }[]> {
+    const settings = await this.getTrustSettings();
+    const rows = await this.db.select().from(s.agents);
+    const ids = new Set<string>([...rows.map((r) => r.id), ...Object.keys(AGENT_TIER_DEFAULTS)]);
+    const out: { agentId: string; tier: number; compartments: string[] }[] = [];
+    for (const id of [...ids].sort()) {
+      out.push(await this.viewerContext(id, settings));
+    }
+    return out;
+  }
+
+  /**
+   * THE visibility predicate (W-1.2 + W-1.5). A viewer sees a document
+   * iff the document's compartment is one of theirs (never crossable,
+   * regardless of tier or allowed_agents) AND (they are named in
+   * allowed_agents OR their tier is at least as trusted as the
+   * document's sensitivity: tier <= sensitivity).
+   */
+  private docVisibleTo(
+    viewer: { agentId: string; tier: number; compartments: string[] },
+    doc: { sensitivityTier: number; allowedAgents: string[]; compartment: string },
+  ): boolean {
+    if (!viewer.compartments.includes(doc.compartment)) return false;
+    if (doc.allowedAgents.includes(viewer.agentId)) return true;
+    return viewer.tier <= doc.sensitivityTier;
   }
 
   // --- Wishlist tranche (Phase 5) ---
@@ -1078,7 +1485,8 @@ export class Hub {
 
   /**
    * Clone a done task as a new open task. Title and instructions (the
-   * original context) carry over verbatim; parent/goal linkage resets —
+   * original context) carry over verbatim, and so do its KB references
+   * (Phase 6, W-1.6); parent/goal linkage resets —
    * parent_task_id is cleared, hop_count restarts at 0, and goal_id is
    * cleared too (a replay is a fresh run, not a fan-out, so the plan gate
    * does not apply). The clone records replay_of; the original records
@@ -1113,6 +1521,9 @@ export class Hub {
       hopCount: 0,
       replayOf: original.id,
       replayedAs: null,
+      // A replay reruns the original context (Phase 6): its KB references
+      // carry over and re-resolve against the new claimer's visibility.
+      kbRefs: original.kbRefs,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -1408,12 +1819,166 @@ export class Hub {
   }
 
   /**
-   * The change feed behind check_in (KB-6). The cursor is the kb_versions
-   * serial sequence as a string. A caller with no cursor (or the legacy "0")
-   * establishes its baseline: no backlog, just the current sequence to diff
-   * against next time.
+   * Record that document content was served to an agent (Phase 6, W-1):
+   * one `kb.served` audit event per document. The W-1.9 dashboard derives
+   * each document's "exposed to" list from these events — a fact served
+   * to a cloud agent cannot be un-shared, so the record is the flag.
+   * Listings (paths/titles only) are not serves and are not recorded.
+   */
+  private async noteKbServes(
+    agent: AgentIdentity,
+    serves: { docId: string; path: string; categories: string[] }[],
+    via: "read" | "search" | "change_feed" | "task_ref",
+  ): Promise<void> {
+    for (const sv of serves) {
+      await this.audit(agent.agentId, "kb.served", sv.path, {
+        via,
+        document_id: sv.docId,
+        categories: sv.categories,
+      });
+    }
+    if (serves.some((sv) => sv.categories.some((c) => (SENSITIVE_CATEGORIES as readonly string[]).includes(c)))) {
+      await this.maybeCombinationGuard(agent);
+    }
+  }
+
+  /**
+   * The combination guard (Phase 6, W-1.7): individually innocuous facts
+   * are sensitive together — travel dates plus home location plus
+   * routines say "the house is empty". When an agent below tier 1 has
+   * been served at least `guard_threshold` distinct sensitive-category
+   * documents (travel / location / routine / people) in the last 24
+   * hours, Relay raises one ask_owner notice — at most one per agent per
+   * UTC day — and audit-logs the trigger as kb.guard_triggered. The
+   * owner can raise the threshold or exempt an agent on the owner page.
+   * Deliberately simple: category tags and a count, no content analysis.
+   */
+  private async maybeCombinationGuard(agent: AgentIdentity): Promise<void> {
+    const tier = await this.agentTrustTier(agent.agentId);
+    if (tier <= 1) return;
+    const settings = await this.getTrustSettings();
+    if (settings.guard_exempt_agents.includes(agent.agentId)) return;
+    const since = new Date(Date.now() - 24 * 3_600_000);
+    const events = await this.db
+      .select()
+      .from(s.auditEvents)
+      .where(
+        and(
+          eq(s.auditEvents.actorAgentId, agent.agentId),
+          eq(s.auditEvents.action, "kb.served"),
+          gt(s.auditEvents.at, since),
+        ),
+      );
+    const sensitivePaths = new Set<string>();
+    for (const e of events) {
+      const cats = (e.detail as { categories?: unknown } | null)?.categories;
+      if (
+        Array.isArray(cats) &&
+        cats.some((c) => typeof c === "string" && (SENSITIVE_CATEGORIES as readonly string[]).includes(c))
+      ) {
+        sensitivePaths.add(e.target);
+      }
+    }
+    if (sensitivePaths.size < settings.guard_threshold) return;
+    // Dedupe: at most one notice per agent per UTC day.
+    const [prior] = await this.db
+      .select()
+      .from(s.auditEvents)
+      .where(
+        and(
+          eq(s.auditEvents.actorAgentId, "relay"),
+          eq(s.auditEvents.action, "kb.guard_triggered"),
+          eq(s.auditEvents.target, agent.agentId),
+          gt(s.auditEvents.at, this.utcDayStart()),
+        ),
+      )
+      .limit(1);
+    if (prior) return;
+    const paths = [...sensitivePaths].sort();
+    await this.audit("relay", "kb.guard_triggered", agent.agentId, {
+      sensitive_documents: paths,
+      threshold: settings.guard_threshold,
+      window_hours: 24,
+    });
+    await this.askOwner(
+      { agentId: "relay", agentLabel: "Relay" },
+      {
+        kind: "question",
+        prompt:
+          `Combination guard: ${agent.agentId} has been served ${paths.length} sensitive documents ` +
+          `(travel / location / routine / people) in the last 24 hours: ${paths.join(", ")}. ` +
+          `Individually fine — together they may say more than ${agent.agentId} needs. ` +
+          "Review its trust tier or compartments if this looks wrong.",
+        context:
+          "Raised automatically by Relay's W-1 combination guard; at most one notice per agent per day. " +
+          "No action is required — this notice is the record.",
+      },
+    );
+  }
+
+  /**
+   * The W-1.9 dashboard data: for every known agent, what it can see
+   * (tier, compartments, visible counts by sensitivity), and for every
+   * document, its visibility fields plus the "exposed to" list derived
+   * from the kb.served audit events — no stored state, so the flag can
+   * never disagree with the log. Exposure starts accumulating with the
+   * Phase 6 upgrade: serves before it were not recorded as serves.
+   */
+  async trustDashboard(): Promise<TrustDashboard> {
+    const settings = await this.getTrustSettings();
+    const contexts = await this.allViewerContexts();
+    const agentRows = await this.db.select().from(s.agents);
+    const labels = new Map(agentRows.map((r) => [r.id, r.label]));
+    const docs = await this.db.select().from(s.kbDocuments).orderBy(asc(s.kbDocuments.path));
+    const serveRows = await this.db
+      .select({ target: s.auditEvents.target, actor: s.auditEvents.actorAgentId })
+      .from(s.auditEvents)
+      .where(eq(s.auditEvents.action, "kb.served"));
+    const exposedByPath = new Map<string, Set<string>>();
+    for (const r of serveRows) {
+      const set = exposedByPath.get(r.target) ?? new Set<string>();
+      set.add(r.actor);
+      exposedByPath.set(r.target, set);
+    }
+    return {
+      settings,
+      agents: contexts.map((c) => {
+        const visible = docs.filter((d) => this.docVisibleTo(c, d));
+        return {
+          agent_id: c.agentId,
+          label: labels.get(c.agentId) ?? c.agentId,
+          trust_tier: c.tier,
+          compartments: c.compartments,
+          visible_by_tier: TRUST_TIERS.map((t) => ({
+            sensitivity_tier: t,
+            count: visible.filter((d) => d.sensitivityTier === t).length,
+          })),
+          visible_count: visible.length,
+        };
+      }),
+      documents: docs.map((d) => ({
+        path: d.path,
+        title: d.title,
+        sensitivity_tier: d.sensitivityTier,
+        compartment: d.compartment,
+        categories: d.categories,
+        allowed_agents: d.allowedAgents,
+        exposed_to: [...(exposedByPath.get(d.path) ?? new Set<string>())].sort(),
+      })),
+    };
+  }
+
+  /**
+   * The change feed behind check_in (KB-6), filtered by the caller's
+   * visibility (Phase 6, W-1.3). The cursor is the kb_versions serial
+   * sequence as a string. A caller with no cursor (or the legacy "0")
+   * establishes its baseline: no backlog, just the current sequence to
+   * diff against next time. The cursor advances over hidden changes too
+   * — next_kb_cursor is always the global sequence — so a filtered feed
+   * never stalls and never leaks how many changes were hidden.
    */
   private async kbChangesSince(
+    agent: AgentIdentity,
     cursorStr?: string,
   ): Promise<{ changes: KbChangeView[]; nextCursor: string }> {
     const parsed =
@@ -1424,19 +1989,33 @@ export class Hub {
     if (parsed === null || parsed === 0) {
       return { changes: [], nextCursor: String(maxSeq) };
     }
+    const viewer = await this.viewerContext(agent.agentId);
     const rows = await this.db
       .select({
         path: s.kbDocuments.path,
         version: s.kbVersions.version,
         createdAt: s.kbVersions.createdAt,
         changedByAgentId: s.kbVersions.changedByAgentId,
+        docId: s.kbDocuments.id,
+        sensitivityTier: s.kbDocuments.sensitivityTier,
+        allowedAgents: s.kbDocuments.allowedAgents,
+        compartment: s.kbDocuments.compartment,
+        categories: s.kbDocuments.categories,
       })
       .from(s.kbVersions)
       .innerJoin(s.kbDocuments, eq(s.kbVersions.documentId, s.kbDocuments.id))
       .where(gt(s.kbVersions.id, parsed))
       .orderBy(asc(s.kbVersions.id));
+    const visible = rows.filter((r) => this.docVisibleTo(viewer, r));
+    if (visible.length > 0) {
+      await this.noteKbServes(
+        agent,
+        visible.map((r) => ({ docId: r.docId, path: r.path, categories: r.categories })),
+        "change_feed",
+      );
+    }
     return {
-      changes: rows.map((r) => ({
+      changes: visible.map((r) => ({
         path: r.path,
         version: r.version,
         updated_at: r.createdAt.toISOString(),
@@ -1446,63 +2025,150 @@ export class Hub {
     };
   }
 
-  /** Read one document by exact path, or list documents (optionally by prefix). */
-  async kbRead(args: { path?: string }): Promise<{ document: KbDocView | null; documents: KbDocSummary[] }> {
+  /**
+   * Read one document by exact path, or list documents (optionally by
+   * prefix) — filtered to what the caller may see (Phase 6, W-1.3). A
+   * document that exists but is not visible answers exactly as if it did
+   * not exist: kb_read never confirms a restricted document (routing
+   * hints live in kb_search, under the owner's stub policy).
+   */
+  async kbRead(
+    agent: AgentIdentity,
+    args: { path?: string },
+  ): Promise<{ document: KbDocView | null; documents: KbDocSummary[] }> {
+    const viewer = await this.viewerContext(agent.agentId);
     const path = args.path?.trim() || undefined;
     if (path) {
       const doc = await this.getKbDocByPath(path);
-      if (doc) return { document: kbDocToView(doc), documents: [] };
-      const listed = await this.listKbDocs(path);
+      if (doc && this.docVisibleTo(viewer, doc)) {
+        await this.noteKbServes(agent, [{ docId: doc.id, path: doc.path, categories: doc.categories }], "read");
+        return { document: kbDocToView(doc), documents: [] };
+      }
+      if (doc) {
+        throw new HubError("kb_not_found", `no KB document at or under path: ${path}`);
+      }
+      const listed = await this.listKbDocs(viewer, path);
       if (listed.length === 0) {
         throw new HubError("kb_not_found", `no KB document at or under path: ${path}`);
       }
       return { document: null, documents: listed };
     }
-    return { document: null, documents: await this.listKbDocs() };
+    return { document: null, documents: await this.listKbDocs(viewer) };
   }
 
-  private async listKbDocs(prefix?: string): Promise<KbDocSummary[]> {
+  private async listKbDocs(
+    viewer: { agentId: string; tier: number; compartments: string[] },
+    prefix?: string,
+  ): Promise<KbDocSummary[]> {
     const rows = await this.db.select().from(s.kbDocuments).orderBy(asc(s.kbDocuments.path));
-    return rows.filter((r) => !prefix || r.path.startsWith(prefix)).map(kbDocToSummary);
+    return rows
+      .filter((r) => (!prefix || r.path.startsWith(prefix)) && this.docVisibleTo(viewer, r))
+      .map(kbDocToSummary);
   }
 
-  /** Full-text search over title + body (KB-5, P0). Title terms weigh more
-   *  than body terms (the trigger stores title at weight A, body at B). */
-  async kbSearch(args: { query: string; limit?: number }): Promise<KbSearchHit[]> {
+  /**
+   * Full-text search over title + body (KB-5, P0), filtered by the
+   * caller's visibility (Phase 6, W-1.3). Title terms weigh more than
+   * body terms (the trigger stores title at weight A, body at B). A hit
+   * the caller may not read comes back as a redacted routing-hint stub
+   * (W-1.4) when the caller's tier allows stubs — path, title and the
+   * agents that may use it, never a snippet — and documents outside the
+   * caller's compartments never appear at all (W-1.5). Hidden-hit counts
+   * are never returned.
+   */
+  async kbSearch(agent: AgentIdentity, args: { query: string; limit?: number }): Promise<KbSearchHit[]> {
     const query = args.query.trim();
     if (!query) throw new HubError("kb_invalid_request", "a search query is required");
     const limit = Math.min(Math.max(args.limit ?? 10, 1), 50);
+    const settings = await this.getTrustSettings();
+    const viewer = await this.viewerContext(agent.agentId, settings);
+    const stubsAllowed = viewer.tier < DEFAULT_TRUST_TIER || settings.search_stubs_for_tier3;
+    // Over-fetch candidates: restricted hits are filtered or stubbed
+    // after ranking and must not eat the visible hits' slots.
+    const fetchLimit = Math.min(limit * 4, 200);
     const result = await this.db.execute(sql`
-      SELECT path, title, version,
+      SELECT id, path, title, version, sensitivity_tier, allowed_agents, compartment, categories,
         ts_headline('english', body, websearch_to_tsquery('english', ${query}),
           'StartSel=<b>, StopSel=</b>, MaxFragments=2, MaxWords=24, MinWords=8') AS snippet,
         ts_rank(search_vector, websearch_to_tsquery('english', ${query})) AS rank
       FROM kb_documents
       WHERE search_vector @@ websearch_to_tsquery('english', ${query})
       ORDER BY rank DESC, path ASC
-      LIMIT ${limit}
+      LIMIT ${fetchLimit}
     `);
     const rows = result.rows as {
+      id: string;
       path: string;
       title: string;
       version: number;
+      sensitivity_tier: number;
+      allowed_agents: string[];
+      compartment: string;
+      categories: string[];
       snippet: string;
       rank: number | string;
     }[];
-    return rows.map((r) => ({
-      path: r.path,
-      title: r.title,
-      snippet: r.snippet,
-      version: r.version,
-      rank: Number(r.rank),
-    }));
+    const hits: KbSearchHit[] = [];
+    const serves: { docId: string; path: string; categories: string[] }[] = [];
+    let contexts: { agentId: string; tier: number; compartments: string[] }[] | null = null;
+    for (const r of rows) {
+      if (hits.length >= limit) break;
+      const docLike = {
+        sensitivityTier: r.sensitivity_tier,
+        allowedAgents: r.allowed_agents,
+        compartment: r.compartment,
+      };
+      if (this.docVisibleTo(viewer, docLike)) {
+        hits.push({
+          path: r.path,
+          title: r.title,
+          snippet: r.snippet,
+          version: r.version,
+          rank: Number(r.rank),
+          sensitivity_tier: r.sensitivity_tier,
+          compartment: r.compartment,
+          categories: r.categories,
+        });
+        serves.push({ docId: r.id, path: r.path, categories: r.categories });
+      } else if (stubsAllowed && viewer.compartments.includes(r.compartment)) {
+        contexts ??= await this.allViewerContexts();
+        hits.push({
+          path: r.path,
+          title: r.title,
+          snippet: "",
+          version: r.version,
+          rank: Number(r.rank),
+          sensitivity_tier: r.sensitivity_tier,
+          compartment: r.compartment,
+          categories: r.categories,
+          restricted: true,
+          visible_to_agent_ids: contexts
+            .filter((c) => this.docVisibleTo(c, docLike))
+            .map((c) => c.agentId),
+        });
+      }
+    }
+    if (serves.length > 0) await this.noteKbServes(agent, serves, "search");
+    return hits;
   }
 
   /** Propose a create or update (KB-2). Nothing lands in the KB until the
-   *  curator applies the proposal. */
+   *  curator applies the proposal. Trust fields (Phase 6, W-1.2/W-1.5)
+   *  state what the document will carry once applied; sensitivity
+   *  defaults to the proposer's own tier. */
   async kbPropose(
     agent: AgentIdentity,
-    args: { kind: KbProposalKind; path: string; title: string; body: string; baseVersion?: number },
+    args: {
+      kind: KbProposalKind;
+      path: string;
+      title: string;
+      body: string;
+      baseVersion?: number;
+      sensitivityTier?: number;
+      allowedAgents?: string[];
+      compartment?: string;
+      categories?: string[];
+    },
   ): Promise<KbProposalView> {
     const path = args.path.trim();
     if (!KB_PATH_RE.test(path)) {
@@ -1511,6 +2177,31 @@ export class Hub {
         `invalid KB path "${args.path}": expected namespace/name, e.g. topics/cooking`,
       );
     }
+    // Trust fields are validated here, so a bad value fails the proposal
+    // outright instead of landing silently.
+    let sensitivityTier = await this.agentTrustTier(agent.agentId);
+    if (args.sensitivityTier !== undefined) {
+      if (!isTrustTier(args.sensitivityTier)) {
+        throw new HubError(
+          "kb_invalid_request",
+          `sensitivity_tier must be one of ${TRUST_TIERS.join(", ")} (1 = most restricted)`,
+        );
+      }
+      sensitivityTier = args.sensitivityTier;
+    }
+    let compartment: string = "personal";
+    if (args.compartment !== undefined) {
+      if (!isCompartment(args.compartment)) {
+        throw new HubError(
+          "kb_invalid_request",
+          `compartment must be one of ${KB_COMPARTMENTS.join(", ")}`,
+        );
+      }
+      compartment = args.compartment;
+    }
+    const allowedAgents = cleanStringList(args.allowedAgents);
+    const categories = cleanStringList(args.categories);
+    if (path.startsWith("people/")) lintPeopleBody(args.body);
     const existing = await this.getKbDocByPath(path);
     if (args.kind === "create") {
       if (existing) {
@@ -1542,6 +2233,12 @@ export class Hub {
       title: args.title,
       body: args.body,
       baseVersion: args.baseVersion ?? null,
+      // Trust fields (Phase 6, W-1): validated above; the sensitivity
+      // default is the proposer's tier (decision 2).
+      sensitivityTier,
+      allowedAgents,
+      compartment,
+      categories,
       status: "pending",
       decidedByAgentId: null,
       decisionNote: null,
@@ -1640,6 +2337,12 @@ export class Hub {
           body: proposal.body,
           version: 1,
           trust: proposal.requiresOwnerApproval ? "owner" : "curated",
+          // Trust fields (Phase 6, W-1): the document inherits exactly
+          // what the proposal carried.
+          sensitivityTier: kbProposalToView(proposal).sensitivity_tier,
+          allowedAgents: proposal.allowedAgents,
+          compartment: proposal.compartment,
+          categories: proposal.categories,
           updatedByAgentId: proposal.agentId,
           createdAt: now,
           updatedAt: now,
@@ -1662,6 +2365,12 @@ export class Hub {
             title: proposal.title,
             body: proposal.body,
             version: resultingVersion,
+            // Trust fields (Phase 6, W-1): an applied update re-states
+            // the document's visibility from the proposal.
+            sensitivityTier: kbProposalToView(proposal).sensitivity_tier,
+            allowedAgents: proposal.allowedAgents,
+            compartment: proposal.compartment,
+            categories: proposal.categories,
             updatedByAgentId: proposal.agentId,
             updatedAt: now,
           })

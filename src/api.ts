@@ -45,6 +45,7 @@ const HTTP_STATUS: Record<HubError["code"], number> = {
   task_not_done: 409,
   agent_capped: 429,
   approval_rule_invalid: 400,
+  trust_invalid: 400,
 };
 
 function sendHubError(reply: FastifyReply, err: unknown) {
@@ -89,6 +90,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       parent_task_id?: string;
       goal_id?: string;
       plan_approval_id?: string;
+      kb_refs?: string[];
     };
     if (!b.title || !b.instructions) {
       return reply.status(400).send({ error: "invalid_request", message: "title and instructions are required" });
@@ -101,6 +103,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
         parentTaskId: b.parent_task_id,
         goalId: b.goal_id,
         planApprovalId: b.plan_approval_id,
+        kbRefs: b.kb_refs,
       });
       return reply.status(201).send(task);
     } catch (err) {
@@ -202,7 +205,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
     if (!(await requireHermes(req, reply))) return reply;
     const q = req.query as { path?: string };
     try {
-      return reply.send(await hub.kbRead({ path: q.path }));
+      return reply.send(await hub.kbRead(HERMES, { path: q.path }));
     } catch (err) {
       return sendHubError(reply, err);
     }
@@ -216,7 +219,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
     }
     const limit = q.limit ? Number(q.limit) : undefined;
     try {
-      return reply.send({ results: await hub.kbSearch({ query: q.q, limit }) });
+      return reply.send({ results: await hub.kbSearch(HERMES, { query: q.q, limit }) });
     } catch (err) {
       return sendHubError(reply, err);
     }
@@ -238,6 +241,10 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       title?: string;
       body?: string;
       base_version?: number;
+      sensitivity_tier?: number;
+      allowed_agents?: string[];
+      compartment?: string;
+      categories?: string[];
     };
     if ((b.kind !== "create" && b.kind !== "update") || !b.path || !b.title || !b.body) {
       return reply.status(400).send({
@@ -252,6 +259,10 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
         title: b.title,
         body: b.body,
         baseVersion: b.base_version,
+        sensitivityTier: b.sensitivity_tier,
+        allowedAgents: b.allowed_agents,
+        compartment: b.compartment,
+        categories: b.categories,
       });
       return reply.status(201).send(proposal);
     } catch (err) {

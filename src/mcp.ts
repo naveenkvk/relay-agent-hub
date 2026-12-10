@@ -38,6 +38,7 @@ const taskViewSchema = {
   hop_count: z.number(),
   replay_of: z.string().nullable(),
   replayed_as: z.string().nullable(),
+  kb_refs: z.array(z.string()).nullable(),
   created_at: z.string(),
   completed_at: z.string().nullable(),
 };
@@ -88,6 +89,10 @@ const kbDocViewSchema = {
   body: z.string(),
   version: z.number(),
   trust: z.string(),
+  sensitivity_tier: z.number(),
+  allowed_agents: z.array(z.string()),
+  compartment: z.string(),
+  categories: z.array(z.string()),
   updated_by_agent_id: z.string(),
   created_at: z.string(),
   updated_at: z.string(),
@@ -98,6 +103,10 @@ const kbDocSummarySchema = {
   title: z.string(),
   version: z.number(),
   trust: z.string(),
+  sensitivity_tier: z.number(),
+  allowed_agents: z.array(z.string()),
+  compartment: z.string(),
+  categories: z.array(z.string()),
   updated_by_agent_id: z.string(),
   updated_at: z.string(),
 };
@@ -110,6 +119,10 @@ const kbProposalViewSchema = {
   title: z.string(),
   body: z.string(),
   base_version: z.number().nullable(),
+  sensitivity_tier: z.number(),
+  allowed_agents: z.array(z.string()),
+  compartment: z.string(),
+  categories: z.array(z.string()),
   status: z.string(),
   decided_by_agent_id: z.string().nullable(),
   decision_note: z.string().nullable(),
@@ -260,7 +273,7 @@ export function buildMcpServer(hub: Hub): McpServer {
     {
       title: "Create a task in Relay",
       description:
-        "Create a task for yourself or another agent. Optionally name the assignee; unassigned tasks are visible to every agent until one claims them. Delegation: pass parent_task_id to make this a subtask (Relay computes its hop_count; creation fails past the hop limit) and goal_id to group it under a goal — once a goal has several open tasks, further creation needs an owner-approved plan (plan_approval_id).",
+        "Create a task for yourself or another agent. Optionally name the assignee; unassigned tasks are visible to every agent until one claims them. Delegation: pass parent_task_id to make this a subtask (Relay computes its hop_count; creation fails past the hop limit) and goal_id to group it under a goal — once a goal has several open tasks, further creation needs an owner-approved plan (plan_approval_id). Need-to-know context (W-1.6): pass kb_refs with KB document paths and Relay embeds the ones the claimer may see into their claim, naming the rest as withheld.",
       annotations: { readOnlyHint: false },
       inputSchema: {
         title: z.string(),
@@ -272,6 +285,10 @@ export function buildMcpServer(hub: Hub): McpServer {
           .string()
           .optional()
           .describe("An owner-approved plan approval (from ask_owner) naming this task's goal_id; required once the goal hits the plan gate."),
+        kb_refs: z
+          .array(z.string())
+          .optional()
+          .describe("KB document paths to attach as need-to-know context (W-1.6). At claim time Relay embeds the bodies of the refs the claimer may see and names the rest in kb_refs_withheld."),
       },
       outputSchema: taskViewSchema,
     },
@@ -284,6 +301,7 @@ export function buildMcpServer(hub: Hub): McpServer {
           parentTaskId: args.parent_task_id,
           goalId: args.goal_id,
           planApprovalId: args.plan_approval_id,
+          kbRefs: args.kb_refs,
         });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(task) }],
@@ -300,10 +318,16 @@ export function buildMcpServer(hub: Hub): McpServer {
     {
       title: "Claim a Relay task",
       description:
-        "Claim an open task and take its lease (default 30 minutes). Only the lease holder can post the result; an expired lease returns the task to open.",
+        "Claim an open task and take its lease (default 30 minutes). Only the lease holder can post the result; an expired lease returns the task to open. If the task carries kb_refs (W-1.6), the claim also returns kb_context — the attached documents you may see, bodies embedded — and kb_refs_withheld, the attached paths you may not see (named only, never embedded).",
       annotations: { readOnlyHint: false },
       inputSchema: { task_id: z.string() },
-      outputSchema: taskViewSchema,
+      outputSchema: {
+        ...taskViewSchema,
+        kb_context: z.array(
+          z.object({ path: z.string(), title: z.string(), body: z.string(), version: z.number() }),
+        ),
+        kb_refs_withheld: z.array(z.string()),
+      },
     },
     async (args, extra) => {
       try {
@@ -396,7 +420,7 @@ export function buildMcpServer(hub: Hub): McpServer {
     {
       title: "Read a knowledge-base document or list documents",
       description:
-        "Read the shared knowledge base. With a path that matches a document exactly, returns the full document (title, body, version). With a path prefix (e.g. 'topics/'), or no path, lists documents with their paths, titles and versions. Pass the kb_cursor you get here into check_in to follow changes.",
+        "Read the shared knowledge base. With a path that matches a document exactly, returns the full document (title, body, version). With a path prefix (e.g. 'topics/'), or no path, lists documents with their paths, titles and versions. Pass the kb_cursor you get here into check_in to follow changes. Trust tiers (W-1): you are served only the documents your tier and compartments allow — a document you may not see reads as not found, and listings show only visible documents.",
       annotations: { readOnlyHint: true },
       inputSchema: {
         path: z
@@ -409,9 +433,9 @@ export function buildMcpServer(hub: Hub): McpServer {
         documents: z.array(z.object(kbDocSummarySchema)),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const out = await hub.kbRead({ path: args.path });
+        const out = await hub.kbRead(agentFrom(extra), { path: args.path });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],
           structuredContent: out,
@@ -427,7 +451,7 @@ export function buildMcpServer(hub: Hub): McpServer {
     {
       title: "Search the knowledge base",
       description:
-        "Full-text search across KB document titles and bodies, ranked (title matches weigh more). Returns each hit's path, title, a highlighted snippet, and version. Use kb_read to fetch the full document.",
+        "Full-text search across KB document titles and bodies, ranked (title matches weigh more). Returns each hit's path, title, a highlighted snippet, and version. Use kb_read to fetch the full document. Trust tiers (W-1): a hit you may not read comes back as a redacted stub (restricted: true, empty snippet, visible_to_agent_ids naming the agents that may use it) when your tier allows routing hints; documents outside your compartments never appear.",
       annotations: { readOnlyHint: true },
       inputSchema: {
         query: z.string().describe("Words to search for, e.g. 'denali tour pickup'."),
@@ -441,13 +465,18 @@ export function buildMcpServer(hub: Hub): McpServer {
             snippet: z.string(),
             version: z.number(),
             rank: z.number(),
+            sensitivity_tier: z.number(),
+            compartment: z.string(),
+            categories: z.array(z.string()),
+            restricted: z.boolean().optional(),
+            visible_to_agent_ids: z.array(z.string()).optional(),
           }),
         ),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const results = await hub.kbSearch({ query: args.query, limit: args.limit });
+        const results = await hub.kbSearch(agentFrom(extra), { query: args.query, limit: args.limit });
         const out = { results };
         return {
           content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],
@@ -464,7 +493,7 @@ export function buildMcpServer(hub: Hub): McpServer {
     {
       title: "Propose a knowledge-base change",
       description:
-        "Propose a new KB document (kind=create) or an edit to an existing one (kind=update, with base_version set to the version you read). Nothing changes until the curator (Hermes) applies your proposal — never assume a proposal was applied. Paths under profile/ and decisions/ are owner-only: those proposals also need the owner's approval before they can be applied.",
+        "Propose a new KB document (kind=create) or an edit to an existing one (kind=update, with base_version set to the version you read). Nothing changes until the curator (Hermes) applies your proposal — never assume a proposal was applied. Paths under profile/ and decisions/ are owner-only: those proposals also need the owner's approval before they can be applied. Trust fields (W-1): sensitivity_tier (1 = most restricted) defaults to your own tier; allowed_agents names agents who may read it regardless of tier; compartment is personal or work; categories tag the document (the owner's combination guard watches travel, location, routine, people). people/ proposals are linted: name, relationship and context only — no emails, phone numbers or street addresses.",
       annotations: { readOnlyHint: false },
       inputSchema: {
         kind: z.enum(["create", "update"]),
@@ -477,6 +506,25 @@ export function buildMcpServer(hub: Hub): McpServer {
           .positive()
           .optional()
           .describe("Updates only: the current version of the document your edit is based on."),
+        sensitivity_tier: z
+          .number()
+          .int()
+          .min(1)
+          .max(3)
+          .optional()
+          .describe("How restricted the document will be (W-1.2): 1 = most restricted. Defaults to your own trust tier."),
+        allowed_agents: z
+          .array(z.string())
+          .optional()
+          .describe("Agent ids that may read the document regardless of tier (W-1.2). Compartments still apply."),
+        compartment: z
+          .enum(["personal", "work"])
+          .optional()
+          .describe("The compartment the document will live in (W-1.5). Defaults to personal; reads never cross compartments."),
+        categories: z
+          .array(z.string())
+          .optional()
+          .describe("Category tags for the document, e.g. travel, location, routine, people."),
       },
       outputSchema: kbProposalViewSchema,
     },
@@ -488,6 +536,10 @@ export function buildMcpServer(hub: Hub): McpServer {
           title: args.title,
           body: args.body,
           baseVersion: args.base_version,
+          sensitivityTier: args.sensitivity_tier,
+          allowedAgents: args.allowed_agents,
+          compartment: args.compartment,
+          categories: args.categories,
         });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(proposal) }],

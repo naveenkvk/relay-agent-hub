@@ -9,7 +9,7 @@
     "web-push": "^4.0.0",
     "zod": "^3.25.76"
   },
-  "description": "Relay — personal agent hub. Phase 5: wishlist tranche 1 — approval rules, task replay, KB hygiene, budget caps, track-record routing at protocol 0.6.0.",
+  "description": "Relay — personal agent hub. Phase 6: W-1 trust tiers and compartments for the shared knowledge base at protocol 0.7.0.",
   "devDependencies": {
     "@types/node": "^24.10.1",
     "@types/pg": "^8.23.1",
@@ -32,5 +32,5 @@
     "db:generate": "drizzle-kit generate"
   },
   "type": "module",
-  "version": "0.6.0"
+  "version": "0.7.0"
 }

@@ -107,7 +107,7 @@ async function mcpClient(accessToken: string): Promise<Client> {
   const transport = new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
   });
-  const client = new Client({ name: "phase5-test", version: "0.6.0" });
+  const client = new Client({ name: "phase5-test", version: "0.7.0" });
   await client.connect(transport);
   return client;
 }
@@ -218,8 +218,8 @@ afterAll(async () => {
   hookServer.close();
 });
 
-describe("tool surface (protocol 0.6.0)", () => {
-  it("exposes list_agents / kb_hygiene as reads and replay_task as a write, at protocol 0.6.0", async () => {
+describe("tool surface (protocol 0.7.0)", () => {
+  it("exposes list_agents / kb_hygiene as reads and replay_task as a write, at protocol 0.7.0", async () => {
     const Muse = await mcpClient((await getTokens("Muse")).access_token);
     try {
       const tools = await Muse.listTools();
@@ -228,9 +228,9 @@ describe("tool surface (protocol 0.6.0)", () => {
       expect(byName.get("kb_hygiene")!.annotations?.readOnlyHint).toBe(true);
       expect(byName.get("replay_task")!.annotations?.readOnlyHint).toBe(false);
       const probe = await call(Muse, "check_in", { status: "idle" });
-      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.6.0");
+      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.7.0");
       const health = await (await fetch(`${BASE}/healthz`)).json();
-      expect(health.slice).toBe(5);
+      expect(health.slice).toBe(6);
     } finally {
       await Muse.close();
     }
@@ -459,9 +459,14 @@ describe("KB hygiene (wishlist #10)", () => {
       expect(restBody.stale.some((s: { path: string }) => s.path === "topics/old-note")).toBe(true);
 
       // Nothing was edited: the old note is still version 1 with its body.
-      const doc = await call(Muse, "kb_read", { path: "topics/old-note" });
-      expect((doc.structured!.document as { body: string; version: number }).body).toBe("An old fact.");
-      expect((doc.structured!.document as { version: number }).version).toBe(1);
+      // (Read back as the curator over REST: since Phase 6 the note —
+      // proposed by Hermes — sits at sensitivity tier 1, so Muse's
+      // kb_read can no longer see it. That is W-1 working as intended.)
+      const docRes = await fetch(`${BASE}/api/kb?path=topics/old-note`, { headers: REST_AUTH });
+      expect(docRes.status).toBe(200);
+      const doc = (await docRes.json()) as { document: { body: string; version: number } };
+      expect(doc.document.body).toBe("An old fact.");
+      expect(doc.document.version).toBe(1);
     } finally {
       await Muse.close();
     }
