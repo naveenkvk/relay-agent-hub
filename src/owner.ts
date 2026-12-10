@@ -4,7 +4,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { RelayConfig } from "./config.js";
 import type { RelayStore } from "./db/store.js";
 import { AuthGuard, clientIp, safeEqual } from "./auth-guard.js";
-import { Hub, type AgentCapView, type AgentTrustView, type ApprovalRuleView, type ApprovalView, type TrustDashboard, type TrustSettings } from "./hub.js";
+import { Hub, PROTOCOL_VERSION, type AgentCapView, type AgentTrustView, type AgentWaitingView, type ApprovalRuleView, type ApprovalView, type ResultInboxEntry, type RosterEntry, type TrustDashboard, type TrustSettings, type W4Settings } from "./hub.js";
+import { SETUP_AGENTS, setupMessageFor } from "./setup-messages.js";
 import type { PushService } from "./push.js";
 
 /**
@@ -346,6 +347,175 @@ function trustDashboardSection(dash: TrustDashboard): string {
 <p class="meta">"Exposed to" is derived from Relay's audit log of document serves since the Phase 6 upgrade: once a document has been served to an agent, raising its sensitivity later cannot un-share it from that agent.</p>`;
 }
 
+
+// --- W-4 owner controls (Phase 7) ---
+
+/** The copy-ready "Tell it now" paste message for one agent (W-4.2). */
+export function tellItNowMessage(label: string, waiting: AgentWaitingView): string {
+  const bits: string[] = [];
+  if (waiting.open_tasks > 0) bits.push(`${waiting.open_tasks} task(s) assigned to you waiting`);
+  if (waiting.pending_answers > 0) bits.push(`${waiting.pending_answers} answer(s) from me waiting`);
+  const waitingText = bits.length > 0 ? `Relay has ${bits.join(" and ")}.` : "Nothing is assigned to you right now, but please check in so Relay knows you are current.";
+  return (
+    `Hi ${label} — please check in with Relay now: call Relay's check_in tool ` +
+    `(status "idle", or "working" if you are mid-task) and act on what it returns. ${waitingText} ` +
+    `Include your setup acknowledgement (protocol ${PROTOCOL_VERSION}) in the check-in.`
+  );
+}
+
+const COPY_SCRIPT = `<script>
+function copyText(id, btn) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const done = () => { if (btn) { const t = btn.textContent; btn.textContent = "Copied"; setTimeout(() => { btn.textContent = t; }, 1500); } };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(el.value).then(done).catch(() => { el.select(); document.execCommand("copy"); done(); });
+  } else { el.select(); document.execCommand("copy"); done(); }
+}
+</script>`;
+
+function w4Section(
+  roster: RosterEntry[],
+  waiting: AgentWaitingView[],
+  settings: W4Settings,
+): string {
+  const waitingById = new Map(waiting.map((w) => [w.agent_id, w]));
+  const rows = roster
+    .map((r, i) => {
+      const w = waitingById.get(r.agent_id) ?? { agent_id: r.agent_id, label: r.label, open_tasks: 0, pending_answers: 0 };
+      const flags = [
+        r.paused ? '<span class="badge risk">paused</span>' : "",
+        r.pause_violation_at
+          ? `<span class="badge risk">worked while paused ${timeTag(r.pause_violation_at)}</span>`
+          : "",
+        r.setup_stale
+          ? `<span class="badge risk">setup ${r.setup_protocol_version ? esc(r.setup_protocol_version) + " (stale)" : "not reported"}</span>`
+          : `<span class="badge">setup ${esc(r.setup_protocol_version ?? "")}</span>`,
+        r.usage_remaining_pct != null
+          ? `<span class="badge${r.usage_remaining_pct <= settings.low_usage_threshold_pct ? " risk" : ""}">usage ${r.usage_remaining_pct}% left${r.usage_resets_at ? `, resets ${esc(r.usage_resets_at.slice(0, 16).replace("T", " "))} UTC` : ""}</span>`
+          : '<span class="badge">usage not reported</span>',
+        r.wake_registered ? '<span class="badge">wake webhook on</span>' : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const declined = r.setup_permissions?.declined?.length
+        ? `<br><span class="meta">declined permissions: ${esc(r.setup_permissions.declined.join(", "))}</span>`
+        : "";
+      return `<tr><td><strong>${esc(r.label)}</strong><br><span class="meta">${esc(r.agent_id)}</span></td>
+<td>${flags}${declined}<br><span class="meta">${w.open_tasks} open task(s), ${w.pending_answers} answer(s) waiting</span>
+<details><summary>Tell it now (copy-ready check-in message)</summary>
+<textarea id="tell-${i}" rows="4" readonly style="width:100%">${esc(tellItNowMessage(r.label, w))}</textarea>
+<p><button type="button" onclick="copyText('tell-${i}', this)">Copy message</button></p></details></td>
+<td><form method="post" action="/owner/pause">
+<input type="hidden" name="agent_id" value="${esc(r.agent_id)}">
+<input type="hidden" name="paused" value="${r.paused ? "0" : "1"}">
+<button type="submit" class="${r.paused ? "approve" : "deny"}">${r.paused ? "Resume" : "Pause"}</button>
+</form></td></tr>`;
+    })
+    .join("");
+  const setupBlocks = SETUP_AGENTS.map(
+    (a, i) => `<details><summary>${esc(a.heading)} — setup message (protocol ${PROTOCOL_VERSION})</summary>
+<textarea id="setup-${i}" rows="14" readonly style="width:100%">${esc(setupMessageFor(a.id))}</textarea>
+<p><button type="button" onclick="copyText('setup-${i}', this)">Copy setup message</button>
+<a href="/owner/setup?agent=${esc(a.id)}">Plain text</a></p></details>`,
+  ).join("");
+  const handoffAgentRows = Object.entries(settings.handoff_by_agent)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join(", ");
+  const handoffGoalRows = Object.entries(settings.handoff_by_goal)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join(", ");
+  return `<h2>Agent control (Phase 7, W-4)</h2>
+<p class="meta">Pause stops an agent taking new work — check-ins show it paused, claims and new assignments are refused, and Relay flags an agent that keeps claiming or completing work while paused. Pause-all is the kill switch for every agent at once${settings.pause_all ? " — <strong>it is ON now</strong>" : ""}.</p>
+<p><form method="post" action="/owner/pause-all" style="display:inline">
+<input type="hidden" name="paused" value="${settings.pause_all ? "0" : "1"}">
+<button type="submit" class="${settings.pause_all ? "approve" : "deny"}">${settings.pause_all ? "Resume all agents" : "Pause ALL agents"}</button>
+</form>
+<a href="/owner/results"><button type="button">Results inbox</button></a>
+<a href="/owner/export.json"><button type="button">Download owner export (JSON)</button></a></p>
+<table><tr><th>Agent</th><th>State</th><th>Kill switch</th></tr>${rows || '<tr><td colspan="3">no agents yet</td></tr>'}</table>
+<section class="card"><form method="post" action="/owner/w4/settings">
+<label>Low-usage alert threshold (% remaining)<br><input type="text" name="low_usage_threshold_pct" inputmode="numeric" value="${settings.low_usage_threshold_pct}"></label>
+<label>Hand-off approval — default mode
+<select name="handoff_default">
+<option value="through"${settings.handoff_default === "through" ? " selected" : ""}>through (delegations claimable at once)</option>
+<option value="approval"${settings.handoff_default === "approval" ? " selected" : ""}>approval (delegations wait for you)</option>
+</select></label>
+<p class="meta">Per-agent overrides: ${esc(handoffAgentRows || "none")} · Per-goal overrides: ${esc(handoffGoalRows || "none")} (goal wins over agent wins over default; the mode is keyed on the delegating agent)</p>
+<label>Set per-agent mode — agent id<br><input type="text" name="handoff_agent_id"></label>
+<label>Mode
+<select name="handoff_agent_mode">
+<option value="">(leave unchanged)</option>
+<option value="through">through</option>
+<option value="approval">approval</option>
+<option value="clear">clear override</option>
+</select></label>
+<label>Set per-goal mode — goal id<br><input type="text" name="handoff_goal_id"></label>
+<label>Mode
+<select name="handoff_goal_mode">
+<option value="">(leave unchanged)</option>
+<option value="through">through</option>
+<option value="approval">approval</option>
+<option value="clear">clear override</option>
+</select></label>
+<p><button type="submit">Save W-4 settings</button></p></form></section>
+<h3>Setup messages (protocol ${PROTOCOL_VERSION})</h3>
+<p class="meta">Generated from the same canonical template the docs embed — copy one and paste it to that agent. Its next check-in acknowledgement shows above.</p>
+${setupBlocks}
+${COPY_SCRIPT}`;
+}
+
+function renderResultsPage(entries: ResultInboxEntry[], roster: RosterEntry[], msg: string | null): string {
+  const cards = entries
+    .map((e) => {
+      const t = e.task;
+      const reviewers = roster
+        .filter((r) => r.agent_id !== t.result_by_agent_id)
+        .map((r) => `<option value="${esc(r.agent_id)}">${esc(r.label)} (${esc(r.agent_id)})${r.paused ? " — paused" : ""}</option>`)
+        .join("");
+      const reviewRows = e.reviews
+        .map(
+          (r) =>
+            `<li><strong>${esc(r.reviewer_agent_id ?? "?")}</strong> — ${esc(r.status)}` +
+            `${r.verdict ? `: ${esc(r.verdict)}` : ""} <span class="meta">(${esc(r.task_id)}, asked ${timeTag(r.created_at)}${r.completed_at ? `, verdict ${timeTag(r.completed_at)}` : ""})</span></li>`,
+        )
+        .join("");
+      return `<section class="card">
+<h3>${esc(t.title)}</h3>
+<p class="meta">${esc(t.id)} · done by ${esc(t.result_by_agent_id ?? "?")}${t.completed_at ? ` · ${timeTag(t.completed_at)}` : ""}${t.goal_id ? ` · goal ${esc(t.goal_id)}` : ""}</p>
+<details><summary>Original instructions</summary><p class="context">${esc(t.instructions)}</p></details>
+<p><strong>Result:</strong> ${esc(t.result_summary ?? "(no summary)")}</p>
+${reviewRows ? `<p><strong>Reviews:</strong></p><ul>${reviewRows}</ul>` : "<p class=\"meta\">No review yet.</p>"}
+<form method="post" action="/owner/results/review">
+<input type="hidden" name="task_id" value="${esc(t.id)}">
+<label>Second agent to check this
+<select name="reviewer_agent_id">${reviewers}</select></label>
+<p><button type="submit">Request review</button></p>
+</form></section>`;
+    })
+    .join("");
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay — results inbox</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:44rem;margin:1rem auto;padding:0 1rem;color:#0f172a}
+.card{border:1px solid #cbd5e1;border-radius:.6rem;padding:1rem;margin:0 0 1rem}
+.meta{color:#64748b;font-size:.85rem}
+.context{white-space:pre-wrap}
+button{padding:.6rem 1.1rem;border-radius:.5rem;border:1px solid #94a3b8;background:#f8fafc;font-size:1rem}
+select{padding:.5rem;margin:.3rem 0}
+${SHARED_CSS}
+</style></head><body>
+<h1>Relay — results inbox (${entries.length} finished)</h1>
+<p><a href="/owner/">Approvals &amp; agent control</a> · <a href="/spike/status">Status page</a></p>
+${msg ? `<section class="card"><p>${esc(msg)}</p></section>` : ""}
+<p class="meta">One click assigns a second agent a review task linked to the original; its verdict lands back here. The reviewer gets the original task and result, and any attached KB references still resolve against its trust tier.</p>
+${cards || "<p>No finished tasks yet.</p>"}
+${TIME_AND_REFRESH_SCRIPT}
+</body></html>`;
+}
+
 function renderPage(
   pending: ApprovalView[],
   decided: ApprovalView[],
@@ -359,6 +529,7 @@ function renderPage(
     threshold: 20,
   },
   trust: { agents: AgentTrustView[]; settings: TrustSettings; dashboard: TrustDashboard } | null = null,
+  w4: { roster: RosterEntry[]; waiting: AgentWaitingView[]; settings: W4Settings } | null = null,
 ): string {
   // W-3.3: while the global login lockout is active, failed logins answer
   // 429; the owner clears it from here (a correct password still signs in).
@@ -450,6 +621,7 @@ ${SHARED_CSS}
 ${lockoutBanner}
 <p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a></p>
 ${pushSection}
+${w4 ? w4Section(w4.roster, w4.waiting, w4.settings) : ""}
 ${phase5Section(rules, caps)}
 ${trust ? trustSection(trust.agents, trust.settings) + trustDashboardSection(trust.dashboard) : ""}
 <h2>Waiting on you</h2>
@@ -581,12 +753,17 @@ export function registerOwner(
       const trustAgents = await hub.listAgentTrust();
       const trustSettings = await hub.getTrustSettings();
       const trustDashboard = await hub.trustDashboard();
+      const w4 = {
+        roster: await hub.agentRoster(),
+        waiting: await hub.agentWaitingCounts(),
+        settings: await hub.getW4Settings(),
+      };
       return reply.type("text/html").send(
         renderPage(pending, decided, push.enabled, Boolean(push.publicKey), rules, caps, {
           locked: authGuard.isLocked(),
           failures: authGuard.failuresInWindow(),
           threshold: cfg.rateLimitLockoutThreshold ?? 20,
-        }, { agents: trustAgents, settings: trustSettings, dashboard: trustDashboard }),
+        }, { agents: trustAgents, settings: trustSettings, dashboard: trustDashboard }, w4),
       );
     });
 
@@ -687,6 +864,101 @@ export function registerOwner(
         // Invalid input: back to the page, nothing stored.
       }
       return reply.status(303).header("Location", "/owner/").send();
+    });
+
+
+    // --- W-4 owner controls (Phase 7) ---
+
+    // Kill switch (W-4.1): pause/resume one agent, or all of them.
+    scope.post("/owner/pause", async (req, reply) => {
+      const b = (req.body ?? {}) as { agent_id?: string; paused?: string };
+      if (b.agent_id) {
+        try {
+          await hub.setAgentPaused(b.agent_id, b.paused === "1");
+        } catch {
+          // Invalid input: back to the page, nothing stored.
+        }
+      }
+      return reply.status(303).header("Location", "/owner/").send();
+    });
+
+    scope.post("/owner/pause-all", async (req, reply) => {
+      const b = (req.body ?? {}) as { paused?: string };
+      await hub.setPauseAll(b.paused === "1");
+      return reply.status(303).header("Location", "/owner/").send();
+    });
+
+    // W-4 settings (W-4.6 threshold, W-4.7 hand-off modes).
+    scope.post("/owner/w4/settings", async (req, reply) => {
+      const b = (req.body ?? {}) as {
+        low_usage_threshold_pct?: string;
+        handoff_default?: string;
+        handoff_agent_id?: string;
+        handoff_agent_mode?: string;
+        handoff_goal_id?: string;
+        handoff_goal_mode?: string;
+      };
+      const current = await hub.getW4Settings();
+      const byAgent = { ...current.handoff_by_agent };
+      const byGoal = { ...current.handoff_by_goal };
+      const applyMode = (map: Record<string, "through" | "approval">, key?: string, mode?: string) => {
+        if (!key?.trim() || !mode) return;
+        if (mode === "clear") delete map[key.trim()];
+        else if (mode === "through" || mode === "approval") map[key.trim()] = mode;
+      };
+      applyMode(byAgent, b.handoff_agent_id, b.handoff_agent_mode);
+      applyMode(byGoal, b.handoff_goal_id, b.handoff_goal_mode);
+      const threshold = b.low_usage_threshold_pct ? Number(b.low_usage_threshold_pct) : NaN;
+      await hub.setW4Settings({
+        low_usage_threshold_pct:
+          Number.isFinite(threshold) && threshold > 0 && threshold < 100 ? threshold : undefined,
+        handoff_default:
+          b.handoff_default === "approval" || b.handoff_default === "through" ? b.handoff_default : undefined,
+        handoff_by_agent: byAgent,
+        handoff_by_goal: byGoal,
+      });
+      return reply.status(303).header("Location", "/owner/").send();
+    });
+
+    // Results inbox (W-4.4) + one-click second-agent review.
+    scope.get("/owner/results", async (req, reply) => {
+      const q = req.query as { msg?: string };
+      const entries = await hub.listResults(50);
+      const roster = await hub.agentRoster();
+      return reply.type("text/html").send(renderResultsPage(entries, roster, q.msg ?? null));
+    });
+
+    scope.post("/owner/results/review", async (req, reply) => {
+      const b = (req.body ?? {}) as { task_id?: string; reviewer_agent_id?: string };
+      let msg = "Review requested.";
+      if (b.task_id && b.reviewer_agent_id) {
+        try {
+          const review = await hub.requestReview(b.task_id, b.reviewer_agent_id);
+          msg = `Review requested: ${review.id} assigned to ${b.reviewer_agent_id}.`;
+        } catch (err) {
+          msg = `Could not request review: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+      return reply
+        .status(303)
+        .header("Location", `/owner/results?msg=${encodeURIComponent(msg)}`)
+        .send();
+    });
+
+    // Owner export (W-4.8): one JSON download, credentials excluded.
+    scope.get("/owner/export.json", async (_req, reply) => {
+      const data = await hub.ownerExport();
+      const stamp = new Date().toISOString().slice(0, 10);
+      return reply
+        .type("application/json")
+        .header("Content-Disposition", `attachment; filename="relay-export-${stamp}.json"`)
+        .send(JSON.stringify(data, null, 2));
+    });
+
+    // Setup-message generator (W-4.5): plain-text canonical setup text.
+    scope.get("/owner/setup", async (req, reply) => {
+      const q = req.query as { agent?: string };
+      return reply.type("text/plain; charset=utf-8").send(setupMessageFor(q.agent ?? "muse"));
     });
 
     scope.get("/owner/manifest.webmanifest", async (_req, reply) => {
@@ -801,13 +1073,27 @@ function registerStatusPage(app: FastifyInstance, hub: Hub, store: RelayStore) {
     const boss = await hub.bossStatus({ agentId: "owner", agentLabel: "Owner" });
     const roster = await hub.agentRoster();
     // W-2.6: agent cards with a status dot and a friendly name.
+    const waitingCounts = await hub.agentWaitingCounts();
+    const waitingById = new Map(waitingCounts.map((w) => [w.agent_id, w]));
     const rosterRows = roster
-      .map((r) => {
+      .map((r, i) => {
         const dot = agentDot(r.last_check_in_at, r.stale);
+        const w = waitingById.get(r.agent_id) ?? { agent_id: r.agent_id, label: r.label, open_tasks: 0, pending_answers: 0 };
+        const flags = [
+          r.paused ? ' <span class="badge risk">paused</span>' : "",
+          r.pause_violation_at ? ' <span class="badge risk">worked while paused</span>' : "",
+          r.setup_stale
+            ? ` <span class="badge risk">setup ${r.setup_protocol_version ? esc(r.setup_protocol_version) + " stale" : "not reported"}</span>`
+            : ` <span class="badge">setup ${esc(r.setup_protocol_version ?? "")}</span>`,
+          r.usage_remaining_pct != null ? ` <span class="badge">usage ${r.usage_remaining_pct}% left</span>` : "",
+          r.wake_registered ? ' <span class="badge">wake on</span>' : "",
+        ].join("");
         return (
           `<div class="agent-card"><span class="dot ${dot.cls}"></span><strong>${esc(r.label)}</strong> ` +
-          `<span class="meta">(${esc(r.agent_id)})</span><br>${esc(dot.word)} · wake: ${esc(r.wake_mode)} · ` +
-          `expected every ${r.expected_cadence_minutes ?? "—"} min<br>Last check-in: ${r.last_check_in_at ? timeTag(r.last_check_in_at) : "never"}</div>`
+          `<span class="meta">(${esc(r.agent_id)})</span>${flags}<br>${esc(dot.word)} · wake: ${esc(r.wake_mode)} · ` +
+          `expected every ${r.expected_cadence_minutes ?? "—"} min<br>Last check-in: ${r.last_check_in_at ? timeTag(r.last_check_in_at) : "never"}` +
+          `<details><summary>Tell it now</summary><textarea id="status-tell-${i}" rows="4" readonly style="width:100%">${esc(tellItNowMessage(r.label, w))}</textarea>` +
+          `<p><button type="button" onclick="copyText('status-tell-${i}', this)">Copy message</button></p></details></div>`
         );
       })
       .join("");
@@ -886,7 +1172,7 @@ function registerStatusPage(app: FastifyInstance, hub: Hub, store: RelayStore) {
 ${SHARED_CSS}
 </style>
 </head><body>
-<h1>Relay — status (Phase 5)</h1>
+<h1>Relay — status (Phase 7)</h1>
 ${summaryStrip}
 ${filterChips}
 <h2>Audit timeline (Phase 5)</h2>
@@ -910,6 +1196,7 @@ Set them on the <a href="/owner/">owner page</a>.</p>
 <h2>Tasks by goal</h2>
 ${goalView || "<p>none yet</p>"}
 <h2>Results posted</h2>
+<p>Finished work with second-agent reviews lives in the <a href="/owner/results">Results inbox</a>; agent control, setup messages and the owner export are on the <a href="/owner/">owner page</a>.</p>
 <table><tr><th>Agent</th><th>Task</th><th>Summary</th><th>At</th></tr>${resultRows || '<tr><td colspan="4">none yet</td></tr>'}</table>
 <h2>Registered OAuth clients</h2>
 <table><tr><th>Client name</th><th>Client ID</th></tr>${clientRows || '<tr><td colspan="2">none yet</td></tr>'}</table>
@@ -925,6 +1212,7 @@ document.querySelectorAll("[data-filter]").forEach((chip) => {
   });
 });
 </script>
+${COPY_SCRIPT}
 ${TIME_AND_REFRESH_SCRIPT}
 </body></html>`;
     return reply.type("text/html").send(html);

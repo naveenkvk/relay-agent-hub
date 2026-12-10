@@ -1,16 +1,17 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { RelayConfig, WakeMode } from "./config.js";
 import type { RelayDb } from "./db/index.js";
 import * as s from "./db/schema.js";
 import { newId, type AgentIdentity } from "./store.js";
+import { scanFields, secretKindLabel } from "./secrets.js";
 
-export const PROTOCOL_VERSION = "0.7.0";
+export const PROTOCOL_VERSION = "0.8.0";
 
 /** KB paths are namespace/name: lowercase segments, at least one slash. */
 const KB_PATH_RE = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-_.]*)+$/;
 
-export type TaskStatus = "open" | "claimed" | "done";
+export type TaskStatus = "open" | "claimed" | "done" | "pending_approval" | "cancelled";
 
 export type TaskView = {
   id: string;
@@ -32,6 +33,10 @@ export type TaskView = {
   replayed_as: string | null;
   /** KB references (Phase 6, W-1.6): attached document paths, or null. */
   kb_refs: string[] | null;
+  /** Review linkage (Phase 7, W-4.4): the finished task this reviews, or null. */
+  review_of: string | null;
+  /** Hand-off approval gate (Phase 7, W-4.7): the gating approval, or null. */
+  handoff_approval_id: string | null;
   created_at: string;
   completed_at: string | null;
 }
@@ -200,6 +205,20 @@ export type RosterEntry = {
   /** True when the last check-in is older than 2× the expected cadence.
    *  Never true when no cadence is expected. */
   stale: boolean;
+  /** Owner kill switch (Phase 7, W-4.1): effective pause (own or pause-all). */
+  paused: boolean;
+  /** Last claim/completion attempt while paused, this episode (W-4.1). */
+  pause_violation_at: string | null;
+  /** A wake webhook is registered for this agent (Phase 7, W-4.2). */
+  wake_registered: boolean;
+  /** Setup acknowledgement (Phase 7, W-4.5): adopted version, null = never reported. */
+  setup_protocol_version: string | null;
+  /** True when the adopted setup version is not the current protocol. */
+  setup_stale: boolean;
+  setup_permissions: { accepted: string[]; declined: string[] } | null;
+  /** Last reported usage (Phase 7, W-4.6); null when never reported. */
+  usage_remaining_pct: number | null;
+  usage_resets_at: string | null;
 }
 
 /**
@@ -403,6 +422,48 @@ export type AgentStatsView = RosterEntry & {
   avg_completion_minutes: number | null;
 }
 
+// --- W-4 gaps (Phase 7) ---
+
+/** Hand-off approval mode (W-4.7): delegations pass through, or wait for the owner. */
+export type HandoffMode = "through" | "approval";
+
+/**
+ * The W-4 owner settings, stored as one JSON row in relay_settings
+ * (key "w4"): the pause-all flag, the low-usage threshold, and the
+ * hand-off approval modes (default, per delegating agent, per goal —
+ * goal wins over agent wins over default). Owner page only; no
+ * agent-facing surface can write here.
+ */
+export type W4Settings = {
+  pause_all: boolean;
+  low_usage_threshold_pct: number;
+  handoff_default: HandoffMode;
+  handoff_by_agent: Record<string, HandoffMode>;
+  handoff_by_goal: Record<string, HandoffMode>;
+}
+
+/** One finished task with its reviews, for the Results inbox (W-4.4). */
+export type ResultInboxEntry = {
+  task: TaskView;
+  reviews: {
+    task_id: string;
+    reviewer_agent_id: string | null;
+    status: TaskStatus;
+    /** The verdict: the review task's result summary, once posted. */
+    verdict: string | null;
+    created_at: string;
+    completed_at: string | null;
+  }[];
+}
+
+/** Waiting-work counts per agent, for "Tell it now" (W-4.2). */
+export type AgentWaitingView = {
+  agent_id: string;
+  label: string;
+  open_tasks: number;
+  pending_answers: number;
+}
+
 export type CheckInResult = {
   protocol_version: string;
   paused: boolean;
@@ -417,6 +478,8 @@ export type CheckInResult = {
   agents?: RosterEntry[];
   /** Budget-cap state (Phase 5): present when the owner set a cap for this agent. */
   budget?: AgentCapView;
+  /** Owner pause state (Phase 7, W-4.1): present when the owner has paused this agent. */
+  pause?: { owner_paused: true; pause_all: boolean; paused_at: string | null };
 }
 
 export class HubError extends Error {
@@ -443,7 +506,13 @@ export class HubError extends Error {
       | "task_not_done"
       | "agent_capped"
       | "approval_rule_invalid"
-      | "trust_invalid",
+      | "trust_invalid"
+      | "agent_paused"
+      | "secret_detected"
+      | "task_pending_approval"
+      | "review_invalid"
+      | "wake_invalid"
+      | "w4_invalid",
     message: string,
   ) {
     super(message);
@@ -585,6 +654,8 @@ function toView(row: TaskRow): TaskView {
     replay_of: row.replayOf,
     replayed_as: row.replayedAs,
     kb_refs: row.kbRefs,
+    review_of: row.reviewOf,
+    handoff_approval_id: row.handoffApprovalId,
     created_at: row.createdAt.toISOString(),
     completed_at: row.completedAt?.toISOString() ?? null,
   };
@@ -606,6 +677,8 @@ export class Hub {
     private hooks: {
       onApprovalRequested?: (approval: ApprovalView) => void;
       onBudgetCapReached?: (cap: AgentCapView) => void;
+      /** Generic owner alert (Phase 7): pause violations, secret hits, low usage. */
+      onOwnerAlert?: (title: string, body: string) => void;
     } = {},
   ) {}
 
@@ -649,6 +722,7 @@ export class Hub {
 
   /** The agent roster the boss (and the owner's status page) sees. */
   async agentRoster(now: Date = new Date()): Promise<RosterEntry[]> {
+    const settings = await this.getW4Settings();
     const rows = await this.db.select().from(s.agents).orderBy(asc(s.agents.id));
     return rows.map((row) => {
       const info = this.wakeInfoFor(row);
@@ -663,9 +737,569 @@ export class Hub {
         wake_mode: info.wakeMode,
         expected_cadence_minutes: info.expectedCadenceMinutes,
         stale,
+        paused: row.paused || settings.pause_all,
+        pause_violation_at: row.pauseViolationAt?.toISOString() ?? null,
+        wake_registered: Boolean(row.wakeWebhookUrl),
+        setup_protocol_version: row.setupProtocolVersion,
+        setup_stale: row.setupProtocolVersion !== PROTOCOL_VERSION,
+        setup_permissions: row.setupPermissions,
+        usage_remaining_pct: row.lastUsageRemainingPct,
+        usage_resets_at: row.lastUsageResetsAt?.toISOString() ?? null,
       };
     });
   }
+
+  // --- W-4 gaps (Phase 7) ---
+  //
+  // Owner kill switch (W-4.1), wake subscriptions (W-4.2), the secret
+  // scanner gate (W-4.3), the Results inbox (W-4.4), setup
+  // acknowledgement (W-4.5), usage display/alerts (W-4.6), hand-off
+  // approval mode (W-4.7) and the owner export (W-4.8). Owner control
+  // lives on the owner page; these Hub methods are the single
+  // implementation every surface calls.
+
+  private get defaultLowUsageThresholdPct(): number {
+    const n = this.cfg.lowUsageThresholdPct;
+    return n != null && n > 0 && n < 100 ? n : 20;
+  }
+
+  /** The W-4 owner settings, merged over the defaults. */
+  async getW4Settings(): Promise<W4Settings> {
+    const [row] = await this.db.select().from(s.relaySettings).where(eq(s.relaySettings.key, "w4"));
+    const raw = (row?.value ?? {}) as Partial<W4Settings>;
+    const modes = (v: unknown): Record<string, HandoffMode> => {
+      const out: Record<string, HandoffMode> = {};
+      if (v && typeof v === "object") {
+        for (const [k, mode] of Object.entries(v as Record<string, unknown>)) {
+          if (mode === "through" || mode === "approval") out[k] = mode;
+        }
+      }
+      return out;
+    };
+    return {
+      pause_all: raw.pause_all === true,
+      low_usage_threshold_pct:
+        typeof raw.low_usage_threshold_pct === "number" &&
+        raw.low_usage_threshold_pct > 0 &&
+        raw.low_usage_threshold_pct < 100
+          ? raw.low_usage_threshold_pct
+          : this.defaultLowUsageThresholdPct,
+      handoff_default: raw.handoff_default === "approval" ? "approval" : "through",
+      handoff_by_agent: modes(raw.handoff_by_agent),
+      handoff_by_goal: modes(raw.handoff_by_goal),
+    };
+  }
+
+  /** Owner-only: replace the given W-4 settings (owner page forms). */
+  async setW4Settings(patch: Partial<W4Settings>): Promise<W4Settings> {
+    const current = await this.getW4Settings();
+    const next: W4Settings = {
+      pause_all: patch.pause_all !== undefined ? patch.pause_all === true : current.pause_all,
+      low_usage_threshold_pct:
+        patch.low_usage_threshold_pct !== undefined &&
+        patch.low_usage_threshold_pct > 0 &&
+        patch.low_usage_threshold_pct < 100
+          ? patch.low_usage_threshold_pct
+          : current.low_usage_threshold_pct,
+      handoff_default:
+        patch.handoff_default === "approval" || patch.handoff_default === "through"
+          ? patch.handoff_default
+          : current.handoff_default,
+      handoff_by_agent: patch.handoff_by_agent !== undefined ? patch.handoff_by_agent : current.handoff_by_agent,
+      handoff_by_goal: patch.handoff_by_goal !== undefined ? patch.handoff_by_goal : current.handoff_by_goal,
+    };
+    await this.db
+      .insert(s.relaySettings)
+      .values({ key: "w4", value: next, updatedAt: new Date() })
+      .onConflictDoUpdate({ target: s.relaySettings.key, set: { value: next, updatedAt: new Date() } });
+    await this.audit("owner", "w4.settings_updated", "w4", { ...next });
+    return next;
+  }
+
+  // Kill switch (W-4.1). Effective pause = the agent's own flag OR the
+  // pause-all flag. It composes with budget-cap pausing: check_in's
+  // `paused` is true when either applies, and each keeps its own object
+  // (`pause` / `budget`) so the agent can tell why.
+
+  /** Effective owner-pause state for one agent. */
+  async pauseState(agentId: string): Promise<{ ownerPaused: boolean; pauseAll: boolean; pausedAt: string | null }> {
+    const settings = await this.getW4Settings();
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, agentId));
+    return {
+      ownerPaused: Boolean(row?.paused) || settings.pause_all,
+      pauseAll: settings.pause_all,
+      pausedAt: row?.pausedAt?.toISOString() ?? null,
+    };
+  }
+
+  /** Owner-only: pause or resume one agent. */
+  async setAgentPaused(agentId: string, paused: boolean): Promise<void> {
+    const id = agentId.trim();
+    if (!id) throw new HubError("w4_invalid", "agent_id is required to pause or resume an agent");
+    const now = new Date();
+    await this.db
+      .insert(s.agents)
+      .values({ id, label: id, paused, pausedAt: paused ? now : null })
+      .onConflictDoUpdate({
+        target: s.agents.id,
+        set: paused
+          ? { paused: true, pausedAt: now, pauseViolationAt: null, pauseViolationNotifiedAt: null }
+          : { paused: false, pausedAt: null, pauseViolationAt: null, pauseViolationNotifiedAt: null },
+      });
+    await this.audit("owner", paused ? "agent.paused" : "agent.resumed", id, {});
+    this.postWebhook({ event: paused ? "agent.paused" : "agent.resumed", agent_id: id, at: now.toISOString() });
+    this.fireWake(id, paused ? "paused" : "resumed");
+  }
+
+  /** Owner-only: the pause-all kill switch. Individual pauses are untouched. */
+  async setPauseAll(paused: boolean): Promise<W4Settings> {
+    const settings = await this.setW4Settings({ pause_all: paused });
+    await this.audit("owner", paused ? "agent.pause_all" : "agent.resume_all", "all", {});
+    const rows = await this.db.select({ id: s.agents.id }).from(s.agents);
+    for (const r of rows) this.fireWake(r.id, paused ? "paused" : "resumed");
+    return settings;
+  }
+
+  /**
+   * Flag work attempted while paused (W-4.1): audit every attempt, and
+   * notify the owner (push + webhook) once per pause episode. The flag
+   * itself is the agents-row timestamp the owner/status pages render.
+   */
+  private async flagPauseViolation(agentId: string, what: string, taskId?: string): Promise<void> {
+    const now = new Date();
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, agentId));
+    const alreadyNotified = row?.pauseViolationNotifiedAt != null;
+    await this.db
+      .update(s.agents)
+      .set({ pauseViolationAt: now, ...(alreadyNotified ? {} : { pauseViolationNotifiedAt: now }) })
+      .where(eq(s.agents.id, agentId));
+    await this.audit(agentId, "agent.pause_violation", agentId, { what, task_id: taskId ?? null });
+    if (!alreadyNotified) {
+      this.postWebhook({
+        event: "agent.pause_violation",
+        agent_id: agentId,
+        what,
+        task_id: taskId ?? null,
+        at: now.toISOString(),
+      });
+      this.hooks.onOwnerAlert?.(
+        "Relay: paused agent kept working",
+        `${agentId} tried to ${what} while paused${taskId ? ` (task ${taskId})` : ""}. Relay flagged it on the status page.`,
+      );
+    }
+  }
+
+  /**
+   * Record a check-in usage report (W-4.6): denormalize remaining_pct /
+   * resets_at onto the agent row for display, and run the low-usage
+   * alert state machine — notify once on crossing at/below the owner's
+   * threshold, stay quiet while low, re-arm on recovery above it.
+   */
+  private async noteUsageReport(agent: AgentIdentity, usage: unknown): Promise<void> {
+    const u = (usage ?? {}) as { remaining_pct?: unknown; resets_at?: unknown };
+    const remaining = typeof u.remaining_pct === "number" && Number.isFinite(u.remaining_pct)
+      ? Math.min(100, Math.max(0, u.remaining_pct))
+      : null;
+    if (remaining === null) return;
+    const resetsAt =
+      typeof u.resets_at === "string" && Number.isFinite(Date.parse(u.resets_at))
+        ? new Date(u.resets_at)
+        : null;
+    const settings = await this.getW4Settings();
+    const threshold = settings.low_usage_threshold_pct;
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, agent.agentId));
+    const wasAlerted = row?.lowUsageAlerted ?? false;
+    const low = remaining <= threshold;
+    await this.db
+      .update(s.agents)
+      .set({
+        lastUsageRemainingPct: remaining,
+        ...(resetsAt ? { lastUsageResetsAt: resetsAt } : {}),
+        lowUsageAlerted: low,
+      })
+      .where(eq(s.agents.id, agent.agentId));
+    if (low && !wasAlerted) {
+      await this.audit(agent.agentId, "usage.low", agent.agentId, {
+        remaining_pct: remaining,
+        threshold_pct: threshold,
+        resets_at: resetsAt?.toISOString() ?? null,
+      });
+      this.postWebhook({
+        event: "usage.low",
+        agent_id: agent.agentId,
+        remaining_pct: remaining,
+        threshold_pct: threshold,
+        resets_at: resetsAt?.toISOString() ?? null,
+        at: new Date().toISOString(),
+      });
+      this.hooks.onOwnerAlert?.(
+        "Relay: agent usage low",
+        `${agent.agentLabel} (${agent.agentId}) reports ${remaining}% usage remaining` +
+          `${resetsAt ? `, resetting ${resetsAt.toISOString()}` : ""} — at or below your ${threshold}% alert threshold.`,
+      );
+    }
+  }
+
+  /** Throw agent_paused when the owner has paused this agent. */
+  private async assertNotOwnerPaused(agentId: string): Promise<void> {
+    const state = await this.pauseState(agentId);
+    if (state.ownerPaused) {
+      throw new HubError(
+        "agent_paused",
+        `agent ${agentId} is paused by the owner${state.pauseAll ? " (pause-all is on)" : ""}; ` +
+          "new work is stopped until the owner resumes it",
+      );
+    }
+  }
+
+  // Wake subscriptions (W-4.2). An agent registers {webhook_url, secret}
+  // at check-in; Relay POSTs a signed wake event when work arrives for
+  // that agent. Signing follows the PRD webhook pattern: header
+  // X-Relay-Signature: sha256=<HMAC-SHA256(secret, timestamp + "." + body)>
+  // with X-Relay-Timestamp and a unique X-Relay-Event-Id; receivers
+  // reject signatures older than 5 minutes.
+
+  /** Validate + store a wake subscription reported at check-in. */
+  private async registerWake(agentId: string, wake: { webhook_url?: unknown; secret?: unknown }): Promise<void> {
+    const url = typeof wake.webhook_url === "string" ? wake.webhook_url.trim() : "";
+    const secret = typeof wake.secret === "string" ? wake.secret : "";
+    if (!url && !secret) return;
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new HubError("wake_invalid", "wake.webhook_url must be a valid URL");
+    }
+    const localHttp =
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname.endsWith(".ts.net") ||
+        parsed.hostname.endsWith(".local"));
+    if (parsed.protocol !== "https:" && !localHttp) {
+      throw new HubError(
+        "wake_invalid",
+        "wake.webhook_url must be https (http is allowed only for localhost / tailnet hosts)",
+      );
+    }
+    if (parsed.username || parsed.password) {
+      throw new HubError("wake_invalid", "wake.webhook_url must not embed credentials");
+    }
+    if (secret.length < 16) {
+      throw new HubError("wake_invalid", "wake.secret must be at least 16 characters (generate a long random secret)");
+    }
+    await this.db
+      .update(s.agents)
+      .set({ wakeWebhookUrl: url, wakeSecret: secret })
+      .where(eq(s.agents.id, agentId));
+    await this.audit(agentId, "agent.wake_registered", agentId, { webhook_host: parsed.host });
+  }
+
+  /** Fire-and-forget signed wake event to one agent, if it subscribed. */
+  private fireWake(agentId: string, reason: string, detail: Record<string, unknown> = {}): void {
+    void (async () => {
+      try {
+        const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, agentId));
+        if (!row?.wakeWebhookUrl || !row.wakeSecret) return;
+        const body = JSON.stringify({
+          event: "relay.wake",
+          reason,
+          agent_id: agentId,
+          at: new Date().toISOString(),
+          ...detail,
+        });
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const signature = createHmac("sha256", row.wakeSecret)
+          .update(`${timestamp}.${body}`)
+          .digest("hex");
+        const res = await fetch(row.wakeWebhookUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-relay-timestamp": timestamp,
+            "x-relay-signature": `sha256=${signature}`,
+            "x-relay-event-id": randomUUID(),
+          },
+          body,
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) this.log(`wake webhook for ${agentId} (${reason}) returned HTTP ${res.status}`);
+      } catch (err) {
+        this.log(`wake webhook for ${agentId} (${reason}) failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    })();
+  }
+
+  /** Waiting-work counts per agent — what "Tell it now" names (W-4.2). */
+  async agentWaitingCounts(): Promise<AgentWaitingView[]> {
+    await this.releaseExpiredLeases();
+    const roster = await this.agentRoster();
+    const open = await this.db.select().from(s.tasks).where(eq(s.tasks.status, "open"));
+    const decided = await this.db
+      .select()
+      .from(s.approvals)
+      .where(
+        and(
+          isNull(s.approvals.deliveredAt),
+          inArray(s.approvals.status, ["approved", "denied", "answered", "expired"]),
+        ),
+      );
+    return roster.map((r) => ({
+      agent_id: r.agent_id,
+      label: r.label,
+      open_tasks: open.filter((t) => t.assigneeAgentId === r.agent_id).length,
+      pending_answers: decided.filter((a) => a.agentId === r.agent_id).length,
+    }));
+  }
+
+  // Secret scanner gate (W-4.3): scan before anything is stored. The
+  // rejection names the field and the kind — never the secret — and the
+  // owner is told it happened (audit + webhook + push).
+
+  private async assertNoSecrets(
+    agent: AgentIdentity,
+    surface: string,
+    fields: { field: string; value: string | null | undefined }[],
+  ): Promise<void> {
+    const hit = scanFields(fields);
+    if (!hit) return;
+    await this.audit(agent.agentId, "secret.detected", surface, { field: hit.field, kind: hit.kind });
+    this.postWebhook({
+      event: "secret.detected",
+      agent_id: agent.agentId,
+      surface,
+      field: hit.field,
+      kind: hit.kind,
+      at: new Date().toISOString(),
+    });
+    this.hooks.onOwnerAlert?.(
+      "Relay: secret blocked",
+      `${agent.agentLabel} (${agent.agentId}) sent ${secretKindLabel(hit.kind)} in ${surface} field "${hit.field}"; ` +
+        "Relay rejected it and stored nothing.",
+    );
+    throw new HubError(
+      "secret_detected",
+      `${surface} rejected: field "${hit.field}" appears to contain ${secretKindLabel(hit.kind)}. ` +
+        "Relay does not store credentials — remove the secret, refer to it by where it lives instead of by value, and retry.",
+    );
+  }
+
+  // Results inbox (W-4.4): finished tasks with their reviews joined on
+  // review_of. Requesting a review is an owner action; the review task
+  // carries the original title/instructions/result in its instructions
+  // (the owner choosing the reviewer is the owner choosing to share that
+  // result with them) and the original's kb_refs, which still resolve
+  // against the reviewer's visibility at claim time.
+
+  async listResults(limit = 50): Promise<ResultInboxEntry[]> {
+    const done = await this.db
+      .select()
+      .from(s.tasks)
+      .where(eq(s.tasks.status, "done"))
+      .orderBy(desc(s.tasks.completedAt))
+      .limit(Math.min(Math.max(limit, 1), 200));
+    const reviews = await this.db
+      .select()
+      .from(s.tasks)
+      .where(sql`${s.tasks.reviewOf} IS NOT NULL`)
+      .orderBy(asc(s.tasks.createdAt));
+    return done.map((t) => ({
+      task: toView(t),
+      reviews: reviews
+        .filter((r) => r.reviewOf === t.id)
+        .map((r) => ({
+          task_id: r.id,
+          reviewer_agent_id: r.assigneeAgentId ?? r.resultByAgentId,
+          status: r.status as TaskStatus,
+          verdict: r.resultSummary,
+          created_at: r.createdAt.toISOString(),
+          completed_at: r.completedAt?.toISOString() ?? null,
+        })),
+    }));
+  }
+
+  /** Owner-only: assign a second agent to review a finished task. */
+  async requestReview(taskId: string, reviewerAgentId: string): Promise<TaskView> {
+    const original = await this.getTask(taskId);
+    if (!original) throw new HubError("task_not_found", `no such task: ${taskId}`);
+    if (original.status !== "done") {
+      throw new HubError("task_not_done", `task ${taskId} is ${original.status}; only a finished task can be reviewed`);
+    }
+    const reviewer = reviewerAgentId.trim();
+    if (!reviewer) throw new HubError("review_invalid", "reviewer_agent_id is required");
+    if (reviewer === original.resultByAgentId) {
+      throw new HubError(
+        "review_invalid",
+        `${reviewer} produced this result; a review needs a second agent`,
+      );
+    }
+    await this.assertNotOwnerPaused(reviewer);
+    await this.assertNotCapped(reviewer);
+    const now = new Date();
+    const row: TaskRow = {
+      id: newId("tsk"),
+      title: `Review: ${original.title}`,
+      instructions:
+        `Second-agent review of task ${original.id}, requested by the owner from the Results inbox.\n\n` +
+        `Original task title: ${original.title}\n\nOriginal instructions:\n${original.instructions}\n\n` +
+        `Result posted by ${original.resultByAgentId ?? "unknown"}:\n${original.resultSummary ?? "(no summary)"}\n\n` +
+        "Verify the result against the original task: claim this review task, check the work, then post your " +
+        'verdict as the result summary, starting with "Confirmed" or "Disputed" followed by the evidence. ' +
+        "If attached KB references are withheld from you, say so in the verdict instead of guessing.",
+      status: "open",
+      createdByAgentId: "owner",
+      assigneeAgentId: reviewer,
+      leaseOwnerAgentId: null,
+      leaseExpiresAt: null,
+      resultSummary: null,
+      resultByAgentId: null,
+      parentTaskId: null,
+      goalId: original.goalId,
+      hopCount: 0,
+      replayOf: null,
+      replayedAs: null,
+      kbRefs: original.kbRefs,
+      reviewOf: original.id,
+      handoffApprovalId: null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    };
+    await this.db.insert(s.tasks).values(row);
+    await this.audit("owner", "task.review_requested", original.id, {
+      review_task_id: row.id,
+      reviewer_agent_id: reviewer,
+    });
+    const view = toView(row);
+    this.fireWebhook("task.created", view);
+    this.fireWake(reviewer, "task_assigned", { task_id: row.id });
+    return view;
+  }
+
+  // Hand-off approval mode (W-4.7). Resolution: per-goal mode wins over
+  // per-delegating-agent mode wins over the default. Default "through"
+  // preserves pre-Phase-7 behaviour exactly, plan gate included.
+
+  private handoffModeFor(settings: W4Settings, creatorAgentId: string, goalId: string | null): HandoffMode {
+    if (goalId && settings.handoff_by_goal[goalId]) return settings.handoff_by_goal[goalId];
+    return settings.handoff_by_agent[creatorAgentId] ?? settings.handoff_default;
+  }
+
+  /**
+   * Reconcile pending_approval tasks with their gating approvals: an
+   * approved hand-off opens (and wakes its assignee), a denied/expired
+   * one is cancelled. Runs lazily, like lease/approval expiry.
+   */
+  private async syncHandoffApprovals(): Promise<void> {
+    await this.expireApprovals();
+    const pending = await this.db.select().from(s.tasks).where(eq(s.tasks.status, "pending_approval"));
+    for (const task of pending) {
+      if (!task.handoffApprovalId) continue;
+      const [appr] = await this.db.select().from(s.approvals).where(eq(s.approvals.id, task.handoffApprovalId));
+      if (!appr) continue;
+      if (appr.status === "approved") {
+        await this.db
+          .update(s.tasks)
+          .set({ status: "open", updatedAt: new Date() })
+          .where(and(eq(s.tasks.id, task.id), eq(s.tasks.status, "pending_approval")));
+        await this.audit("relay", "task.handoff_approved", task.id, { approval_id: appr.id });
+        if (task.assigneeAgentId) this.fireWake(task.assigneeAgentId, "task_assigned", { task_id: task.id });
+      } else if (appr.status === "denied" || appr.status === "expired") {
+        await this.db
+          .update(s.tasks)
+          .set({
+            status: "cancelled",
+            resultSummary: `Hand-off ${appr.status} by the owner; the task was never made claimable.`,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(s.tasks.id, task.id), eq(s.tasks.status, "pending_approval")));
+        await this.audit("relay", "task.handoff_denied", task.id, { approval_id: appr.id, status: appr.status });
+      }
+    }
+  }
+
+  // Owner export (W-4.8): everything Relay holds, minus credentials.
+  // OAuth clients/codes/tokens, push subscription keys, wake secrets and
+  // every env secret are excluded by construction — the export is built
+  // from explicit field lists, never by dumping tables wholesale.
+
+  async ownerExport(): Promise<Record<string, unknown>> {
+    const [agents, tasks, results, docs, versions, proposals, approvals, rules, caps, audit, boss, checkIns] =
+      await Promise.all([
+        this.db.select().from(s.agents).orderBy(asc(s.agents.id)),
+        this.db.select().from(s.tasks).orderBy(asc(s.tasks.createdAt)),
+        this.db.select().from(s.taskResults).orderBy(asc(s.taskResults.id)),
+        this.db.select().from(s.kbDocuments).orderBy(asc(s.kbDocuments.path)),
+        this.db.select().from(s.kbVersions).orderBy(asc(s.kbVersions.id)),
+        this.db.select().from(s.kbProposals).orderBy(asc(s.kbProposals.createdAt)),
+        this.db.select().from(s.approvals).orderBy(asc(s.approvals.createdAt)),
+        this.listApprovalRules(),
+        this.listAgentCaps(),
+        this.db.select().from(s.auditEvents).orderBy(asc(s.auditEvents.id)),
+        this.getBossRow(),
+        this.db.select().from(s.checkIns).orderBy(asc(s.checkIns.id)),
+      ]);
+    const iso = (d: Date | null) => d?.toISOString() ?? null;
+    const data: Record<string, unknown> = {
+      exported_at: new Date().toISOString(),
+      protocol_version: PROTOCOL_VERSION,
+      excluded:
+        "Credentials are never exported: OAuth clients/codes/tokens, push subscription keys, wake secrets, " +
+        "and all environment secrets are omitted. Wake webhook URLs are included; their signing secrets are not.",
+      agents: agents.map((a) => ({
+        id: a.id,
+        label: a.label,
+        last_status: a.lastStatus,
+        last_checkin_at: iso(a.lastCheckinAt),
+        wake_mode: a.wakeMode,
+        expected_cadence_minutes: a.expectedCadenceMinutes,
+        trust_tier: a.trustTier,
+        paused: a.paused,
+        wake_webhook_url: a.wakeWebhookUrl,
+        setup_protocol_version: a.setupProtocolVersion,
+        setup_permissions: a.setupPermissions,
+        last_usage_remaining_pct: a.lastUsageRemainingPct,
+        last_usage_resets_at: iso(a.lastUsageResetsAt),
+        created_at: iso(a.createdAt),
+      })),
+      tasks: tasks.map(toView),
+      task_results: results.map((r) => ({
+        id: r.id, task_id: r.taskId, agent_id: r.agentId, agent_label: r.agentLabel,
+        summary: r.summary, at: iso(r.at),
+      })),
+      kb_documents: docs.map(kbDocToView),
+      kb_versions: versions.map((v) => ({
+        id: v.id, document_id: v.documentId, version: v.version, title: v.title, body: v.body,
+        changed_by_agent_id: v.changedByAgentId, proposal_id: v.proposalId, created_at: iso(v.createdAt),
+      })),
+      kb_proposals: proposals.map((p) => kbProposalToView(p)),
+      approvals: approvals.map(approvalToView),
+      approval_rules: rules,
+      agent_caps: caps,
+      audit_events: audit.map((e) => ({
+        id: e.id, actor_agent_id: e.actorAgentId, action: e.action, target: e.target,
+        detail: e.detail, at: iso(e.at),
+      })),
+      boss_lease: {
+        holder_agent_id: boss.holderAgentId,
+        lease_expires_at: iso(boss.leaseExpiresAt),
+        goal_brief: boss.goalBrief,
+      },
+      check_ins: checkIns.map((c) => ({
+        id: c.id, agent_id: c.agentId, agent_label: c.agentLabel, status: c.status,
+        usage: c.usage, at: iso(c.at),
+      })),
+      settings: { trust: await this.getTrustSettings(), w4: await this.getW4Settings() },
+    };
+    await this.audit("owner", "owner.export", "export", {
+      tasks: tasks.length,
+      kb_documents: docs.length,
+      approvals: approvals.length,
+      audit_events: audit.length,
+    });
+    return data;
+  }
+
 
   // --- Boss lease (Phase 4, TK-5) ---
   //
@@ -762,9 +1396,18 @@ export class Hub {
 
   async checkIn(
     agent: AgentIdentity,
-    args: { status?: string; usage?: unknown; kb_cursor?: string },
+    args: {
+      status?: string;
+      usage?: unknown;
+      kb_cursor?: string;
+      /** Setup acknowledgement (Phase 7, W-4.5). */
+      setup?: { protocol_version?: unknown; permissions_accepted?: unknown; permissions_declined?: unknown };
+      /** Wake subscription registration (Phase 7, W-4.2). */
+      wake?: { webhook_url?: unknown; secret?: unknown };
+    },
   ): Promise<CheckInResult> {
     await this.releaseExpiredLeases();
+    await this.syncHandoffApprovals();
     const at = new Date();
     const wakeSeed = this.wakeSeedFor(agent.agentId);
     await this.db
@@ -793,6 +1436,23 @@ export class Hub {
       .update(s.agents)
       .set({ lastStatus: args.status ?? "idle", lastCheckinAt: at })
       .where(eq(s.agents.id, agent.agentId));
+    // Phase 7 check-in reports: setup acknowledgement (W-4.5), wake
+    // subscription (W-4.2), last-reported usage + low-usage alert (W-4.6).
+    if (args.setup && typeof args.setup.protocol_version === "string" && args.setup.protocol_version.trim()) {
+      await this.db
+        .update(s.agents)
+        .set({
+          setupProtocolVersion: args.setup.protocol_version.trim(),
+          setupPermissions: {
+            accepted: cleanStringList(args.setup.permissions_accepted),
+            declined: cleanStringList(args.setup.permissions_declined),
+          },
+          setupReportedAt: at,
+        })
+        .where(eq(s.agents.id, agent.agentId));
+    }
+    if (args.wake) await this.registerWake(agent.agentId, args.wake);
+    await this.noteUsageReport(agent, args.usage);
 
     // Open tasks visible to this agent: unassigned, or assigned to it.
     const open = await this.db
@@ -809,11 +1469,15 @@ export class Hub {
       ...mine,
       ...open.filter((t) => t.assigneeAgentId === null || t.assigneeAgentId === agent.agentId),
     ];
-    // Budget caps (Phase 5): a capped agent is paused — no new work is
-    // surfaced, and the capped state rides on the reply.
+    // Budget caps (Phase 5) and the owner kill switch (Phase 7, W-4.1)
+    // compose: either one pauses the agent — no new work is surfaced —
+    // and each state rides on the reply under its own field.
     const budget = await this.budgetState(agent.agentId);
     if (budget?.capped) {
       await this.notifyCapIfNeeded(budget);
+    }
+    const pause = await this.pauseState(agent.agentId);
+    if (budget?.capped || pause.ownerPaused) {
       visible = [];
     }
     const answers = await this.collectAnswers(agent);
@@ -822,8 +1486,11 @@ export class Hub {
     const bossIsLive = this.bossLive(bossRow);
     const result: CheckInResult = {
       protocol_version: PROTOCOL_VERSION,
-      paused: budget?.capped ?? false,
+      paused: (budget?.capped ?? false) || pause.ownerPaused,
       ...(budget ? { budget } : {}),
+      ...(pause.ownerPaused
+        ? { pause: { owner_paused: true as const, pause_all: pause.pauseAll, paused_at: pause.pausedAt } }
+        : {}),
       tasks: visible.map((t) => ({ id: t.id, title: t.title, instructions: t.instructions })),
       answers,
       kb_changes: kb.changes,
@@ -869,6 +1536,16 @@ export class Hub {
       kbRefs?: string[];
     },
   ): Promise<TaskView> {
+    // Secret scanner (Phase 7, W-4.3): nothing credential-shaped is stored.
+    await this.assertNoSecrets(agent, "create_task", [
+      { field: "title", value: args.title },
+      { field: "instructions", value: args.instructions },
+    ]);
+    // Kill switch (W-4.1): a paused agent does not route new work either.
+    if ((await this.pauseState(agent.agentId)).ownerPaused) {
+      await this.flagPauseViolation(agent.agentId, "create a task");
+      await this.assertNotOwnerPaused(agent.agentId);
+    }
     // Delegation chain (TK-4, TK-10): hop_count is server-computed from
     // the parent, never taken from the caller, and capped at MAX_HOPS.
     let hopCount = 0;
@@ -890,16 +1567,28 @@ export class Hub {
     if (goalId) {
       await this.enforcePlanGate(agent, goalId, args.planApprovalId);
     }
-    // Budget caps (Phase 5): no new assignments to a capped agent.
+    // Budget caps (Phase 5) and the kill switch (Phase 7, W-4.1): no
+    // new assignments to a capped or owner-paused agent.
     if (args.assigneeAgentId) {
+      await this.assertNotOwnerPaused(args.assigneeAgentId);
       await this.assertNotCapped(args.assigneeAgentId);
     }
+    // Hand-off approval mode (Phase 7, W-4.7): a delegation — assigning
+    // to another agent, or a subtask — may have to wait for the owner.
+    // The task is created in pending_approval (not surfaced, not
+    // claimable) and the approval rides the ordinary ask_owner queue,
+    // attributed to the delegating agent so the answer returns to it.
+    const isDelegation =
+      (args.assigneeAgentId != null && args.assigneeAgentId !== agent.agentId) || args.parentTaskId != null;
+    const handoffMode = isDelegation
+      ? this.handoffModeFor(await this.getW4Settings(), agent.agentId, goalId)
+      : "through";
     const now = new Date();
     const row: TaskRow = {
       id: newId("tsk"),
       title: args.title,
       instructions: args.instructions,
-      status: "open",
+      status: handoffMode === "approval" ? "pending_approval" : "open",
       createdByAgentId: agent.agentId,
       assigneeAgentId: args.assigneeAgentId ?? null,
       leaseOwnerAgentId: null,
@@ -914,13 +1603,46 @@ export class Hub {
       // Need-to-know context (Phase 6, W-1.6): attached KB paths, resolved
       // against the claimer's visibility at claim time — never at create.
       kbRefs: args.kbRefs && args.kbRefs.length > 0 ? cleanStringList(args.kbRefs) : null,
+      reviewOf: null,
+      handoffApprovalId: null,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
     };
     await this.db.insert(s.tasks).values(row);
+    if (handoffMode === "approval") {
+      const approval = await this.askOwner(agent, {
+        kind: "approval",
+        prompt:
+          `Hand off "${args.title}"` +
+          `${args.assigneeAgentId ? ` to ${args.assigneeAgentId}` : " as a subtask"}` +
+          `${goalId ? ` under goal ${goalId}` : ""}?`,
+        context:
+          "Hand-off approval mode is on for this delegation (W-4.7). The task is held in " +
+          "pending_approval — not claimable — until you approve. Denying cancels it.\n\n" +
+          `Instructions:\n${args.instructions}`,
+        taskId: row.id,
+        actionPayload:
+          `HANDOFF task=${row.id} from=${agent.agentId}` +
+          `${args.assigneeAgentId ? ` to=${args.assigneeAgentId}` : ""}` +
+          `${goalId ? ` goal=${goalId}` : ""} title=${JSON.stringify(args.title)}`,
+      });
+      await this.db
+        .update(s.tasks)
+        .set({ handoffApprovalId: approval.id, updatedAt: new Date() })
+        .where(eq(s.tasks.id, row.id));
+      row.handoffApprovalId = approval.id;
+      // An approval rule may have auto-approved it; reconcile at once so
+      // the returned view already shows the task open.
+      await this.syncHandoffApprovals();
+      const fresh = await this.getTask(row.id);
+      if (fresh) Object.assign(row, fresh);
+    }
     const view = toView(row);
     this.fireWebhook("task.created", view);
+    if (row.status === "open" && row.assigneeAgentId && row.assigneeAgentId !== agent.agentId) {
+      this.fireWake(row.assigneeAgentId, "task_assigned", { task_id: row.id });
+    }
     return view;
   }
 
@@ -974,9 +1696,25 @@ export class Hub {
 
   async claimTask(agent: AgentIdentity, taskId: string): Promise<ClaimTaskView> {
     await this.releaseExpiredLeases();
+    await this.syncHandoffApprovals();
     const task = await this.getTask(taskId);
     if (!task) throw new HubError("task_not_found", `no such task: ${taskId}`);
     if (task.status === "done") throw new HubError("task_done", `task ${taskId} is already done`);
+    if (task.status === "pending_approval") {
+      throw new HubError(
+        "task_pending_approval",
+        `task ${taskId} is waiting for the owner's hand-off approval and is not claimable yet`,
+      );
+    }
+    if (task.status === "cancelled") {
+      throw new HubError("task_done", `task ${taskId} was cancelled (its hand-off was denied or expired)`);
+    }
+    // Kill switch (W-4.1): claiming — including a lease renewal — while
+    // owner-paused is refused and flagged for the owner.
+    if ((await this.pauseState(agent.agentId)).ownerPaused) {
+      await this.flagPauseViolation(agent.agentId, "claim a task", taskId);
+      await this.assertNotOwnerPaused(agent.agentId);
+    }
     // Re-claiming a task you already hold is a lease renewal, not new work.
     if (!(task.status === "claimed" && task.leaseOwnerAgentId === agent.agentId)) {
       await this.assertNotCapped(agent.agentId);
@@ -1041,6 +1779,8 @@ export class Hub {
     taskId: string,
     summary: string,
   ): Promise<{ ok: true; recorded_at: string }> {
+    // Secret scanner (Phase 7, W-4.3) runs before anything is stored.
+    await this.assertNoSecrets(agent, "post_result", [{ field: "summary", value: summary }]);
     await this.releaseExpiredLeases();
     const task = await this.getTask(taskId);
     if (!task) throw new HubError("task_not_found", `no such task: ${taskId}`);
@@ -1050,6 +1790,12 @@ export class Hub {
     }
     if (task.leaseOwnerAgentId !== agent.agentId) {
       throw new HubError("task_not_held", `task ${taskId} is held by ${task.leaseOwnerAgentId}, not ${agent.agentId}`);
+    }
+    // Kill switch (W-4.1): completing work while owner-paused is flagged
+    // for the owner, but the result is still recorded — discarding
+    // finished work would punish the owner, not the agent.
+    if ((await this.pauseState(agent.agentId)).ownerPaused) {
+      await this.flagPauseViolation(agent.agentId, "complete a task", taskId);
     }
     const now = new Date();
     await this.db
@@ -1503,7 +2249,14 @@ export class Hub {
       throw new HubError("task_not_done", `task ${taskId} is ${original.status}; only a finished (done) task can be replayed`);
     }
     const assignee = args.assigneeAgentId ?? original.assigneeAgentId ?? original.resultByAgentId;
-    if (assignee) await this.assertNotCapped(assignee);
+    if ((await this.pauseState(agent.agentId)).ownerPaused) {
+      await this.flagPauseViolation(agent.agentId, "replay a task", taskId);
+      await this.assertNotOwnerPaused(agent.agentId);
+    }
+    if (assignee) {
+      await this.assertNotOwnerPaused(assignee);
+      await this.assertNotCapped(assignee);
+    }
     const now = new Date();
     const row: TaskRow = {
       id: newId("tsk"),
@@ -1524,6 +2277,8 @@ export class Hub {
       // A replay reruns the original context (Phase 6): its KB references
       // carry over and re-resolve against the new claimer's visibility.
       kbRefs: original.kbRefs,
+      reviewOf: null,
+      handoffApprovalId: null,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -1540,6 +2295,9 @@ export class Hub {
     });
     const view = toView(row);
     this.fireWebhook("task.created", view);
+    if (assignee && assignee !== agent.agentId) {
+      this.fireWake(assignee, "task_assigned", { task_id: row.id });
+    }
     return view;
   }
 
@@ -1643,6 +2401,15 @@ export class Hub {
       category?: string;
     },
   ): Promise<ApprovalView> {
+    // Secret scanner (Phase 7, W-4.3). Relay's own internal notices
+    // (combination guard, hand-off approvals) contain no credentials and
+    // pass; an agent payload carrying one is rejected before storage.
+    await this.assertNoSecrets(agent, "ask_owner", [
+      { field: "prompt", value: args.prompt },
+      { field: "context", value: args.context },
+      { field: "action_payload", value: args.actionPayload },
+      ...(args.options ?? []).map((o, i) => ({ field: `options[${i}]`, value: o })),
+    ]);
     await this.expireApprovals();
     const now = new Date();
     // AP-5 (Phase 5): an enabled owner rule matching this agent + category
@@ -1743,7 +2510,7 @@ export class Hub {
 
   /** The owner's queue (AP-2): pending oldest first, then recent decisions. */
   async listApprovals(): Promise<{ pending: ApprovalView[]; decided: ApprovalView[] }> {
-    await this.expireApprovals();
+    await this.syncHandoffApprovals();
     const pending = await this.db
       .select()
       .from(s.approvals)
@@ -1774,6 +2541,10 @@ export class Hub {
     if (updated.length === 0) return undefined;
     const view = approvalToView(updated[0]);
     this.fireApprovalWebhook("approval.answered", view);
+    // A decided hand-off approval opens/cancels its task (W-4.7), and
+    // the asking agent is woken for its answer (W-4.2).
+    await this.syncHandoffApprovals();
+    this.fireWake(view.agent_id, "answer_ready", { approval_id: view.id });
     return view;
   }
 
@@ -1797,6 +2568,7 @@ export class Hub {
     if (updated.length === 0) return undefined;
     const view = approvalToView(updated[0]);
     this.fireApprovalWebhook("approval.answered", view);
+    this.fireWake(view.agent_id, "answer_ready", { approval_id: view.id });
     return view;
   }
 
@@ -2170,6 +2942,11 @@ export class Hub {
       categories?: string[];
     },
   ): Promise<KbProposalView> {
+    // Secret scanner (Phase 7, W-4.3): credentials never enter the KB.
+    await this.assertNoSecrets(agent, "kb_propose", [
+      { field: "title", value: args.title },
+      { field: "body", value: args.body },
+    ]);
     const path = args.path.trim();
     if (!KB_PATH_RE.test(path)) {
       throw new HubError(
