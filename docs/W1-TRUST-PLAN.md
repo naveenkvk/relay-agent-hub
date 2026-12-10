@@ -34,7 +34,8 @@ wishlist text.
    reads, ever, regardless of tier. Everything in the KB today backfills
    to `personal`. Separate Relay instances stay a future option, not
    needed for v1.
-4. **Exposure flag (the wishlist's open question).** Yes, tracked.
+4. **Exposure flag (the wishlist's open question).** Yes — **confirmed
+   by Naveen, Dec 9, 2026.** Tracked.
    Every KB serve (read / search hit / change-feed delivery) is already
    audit-logged; W-1 derives an "exposed to" list per doc from that log
    and shows it on the W-1.9 dashboard. No new stored state, and the
