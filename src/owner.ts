@@ -395,6 +395,9 @@ function w4Section(
           ? `<span class="badge${r.usage_remaining_pct <= settings.low_usage_threshold_pct ? " risk" : ""}">usage ${r.usage_remaining_pct}% left${r.usage_resets_at ? `, resets ${esc(r.usage_resets_at.slice(0, 16).replace("T", " "))} UTC` : ""}</span>`
           : '<span class="badge">usage not reported</span>',
         r.wake_registered ? '<span class="badge">wake webhook on</span>' : "",
+        ...r.capabilities.map(
+          (c) => `<span class="badge" title="${esc(c.detail ?? "")}">${esc(c.name)}</span>`,
+        ),
       ]
         .filter(Boolean)
         .join(" ");
@@ -1087,6 +1090,7 @@ function registerStatusPage(app: FastifyInstance, hub: Hub, store: RelayStore) {
             : ` <span class="badge">setup ${esc(r.setup_protocol_version ?? "")}</span>`,
           r.usage_remaining_pct != null ? ` <span class="badge">usage ${r.usage_remaining_pct}% left</span>` : "",
           r.wake_registered ? ' <span class="badge">wake on</span>' : "",
+          ...r.capabilities.map((c) => ` <span class="badge" title="${esc(c.detail ?? "")}">${esc(c.name)}</span>`),
         ].join("");
         return (
           `<div class="agent-card"><span class="dot ${dot.cls}"></span><strong>${esc(r.label)}</strong> ` +

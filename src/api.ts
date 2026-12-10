@@ -52,11 +52,16 @@ const HTTP_STATUS: Record<HubError["code"], number> = {
   review_invalid: 400,
   wake_invalid: 400,
   w4_invalid: 400,
+  duplicate_task: 409,
+  task_invalid_request: 400,
+  capability_invalid: 400,
+  no_capable_agent: 409,
+  capability_mismatch: 409,
 };
 
 function sendHubError(reply: FastifyReply, err: unknown) {
   if (err instanceof HubError) {
-    return reply.status(HTTP_STATUS[err.code]).send({ error: err.code, message: err.message });
+    return reply.status(HTTP_STATUS[err.code]).send({ error: err.code, message: err.message, ...(err.detail ?? {}) });
   }
   return reply.status(500).send({ error: "internal_error", message: err instanceof Error ? err.message : String(err) });
 }
@@ -84,6 +89,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       kb_cursor?: string;
       setup?: { protocol_version?: unknown; permissions_accepted?: unknown; permissions_declined?: unknown };
       wake?: { webhook_url?: unknown; secret?: unknown };
+      capabilities?: unknown;
     };
     try {
       return reply.send(await hub.checkIn(HERMES, b));
@@ -97,6 +103,32 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
     return reply.send({ tasks: await hub.listTasksFor(HERMES) });
   });
 
+  // Delegation feedback (Phase 8, W-5.1): status reads for tasks Hermes
+  // created or is assigned to; same visibility rule as the MCP tools.
+  app.get("/api/tasks/delegated", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const q = req.query as { status?: string; limit?: string };
+    try {
+      const tasks = await hub.listDelegatedTasks(HERMES, {
+        status: q.status,
+        limit: q.limit ? Number(q.limit) : undefined,
+      });
+      return reply.send({ tasks });
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
+  });
+
+  app.get("/api/tasks/:id", async (req, reply) => {
+    if (!(await requireHermes(req, reply))) return reply;
+    const { id } = req.params as { id: string };
+    try {
+      return reply.send(await hub.getTaskFor(HERMES, id));
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
+  });
+
   app.post("/api/tasks", async (req, reply) => {
     if (!(await requireHermes(req, reply))) return reply;
     const b = (req.body ?? {}) as {
@@ -107,6 +139,8 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       goal_id?: string;
       plan_approval_id?: string;
       kb_refs?: string[];
+      force?: boolean;
+      required_capability?: string;
     };
     if (!b.title || !b.instructions) {
       return reply.status(400).send({ error: "invalid_request", message: "title and instructions are required" });
@@ -120,6 +154,8 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
         goalId: b.goal_id,
         planApprovalId: b.plan_approval_id,
         kbRefs: b.kb_refs,
+        force: b.force,
+        requiredCapability: b.required_capability,
       });
       return reply.status(201).send(task);
     } catch (err) {

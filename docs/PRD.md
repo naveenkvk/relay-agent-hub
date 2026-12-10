@@ -130,7 +130,7 @@ Requirements are numbered for traceability. P0 ships in v1, P1 follows soon afte
 | --- | --- | --- |
 | AG-1 | Register an agent with type, name, role, transport, auth method, wake adapter and check-in interval | P0 |
 | AG-2 | Generate per-platform connector URL, credentials and setup message | P0 — setup-message generator **implemented in Phase 7** (W-4.5): owner UI renders the current protocol's setup text per agent from one canonical template (`src/setup-messages.ts`) |
-| AG-3 | Declare capabilities per agent (e.g. `local_exec`, `email`, `code`, `payments`) used for routing | P0 |
+| AG-3 | Declare capabilities per agent (e.g. `local_exec`, `email`, `code`, `payments`) used for routing | P0 — **implemented in Phase 8** (W-5.6): agents declare capabilities at check-in (full snapshot), shown on roster/list_agents/owner page |
 | AG-4 | Per-agent permission scopes: which tools it may call and which actions need approval | P0 |
 | AG-5 | Pause, resume and revoke one agent or all agents in one action | P0 — pause/resume **implemented in Phase 7** (W-4.1): owner kill switch per agent and pause-all, composing with budget caps; claiming/completing while paused is flagged and the owner notified once per episode. Revoke remains unbuilt |
 | AG-6 | Rotate credentials without re-registering the agent | P1 |
@@ -143,7 +143,7 @@ Requirements are numbered for traceability. P0 ships in v1, P1 follows soon afte
 | TK-1 | Tasks have title, goal, inputs, done-when criteria, owner agent, parent task, priority, due date and status | P0 |
 | TK-2 | Status lifecycle: `queued` → `claimed` → `in_progress` → `needs_input` / `in_review` → `done` / `failed` / `cancelled` | P0 |
 | TK-3 | Claiming is atomic with a lease; an expired lease returns the task to `queued` | P0 |
-| TK-4 | A boss agent can create subtasks and assign them to other agents by name or by capability | P0 |
+| TK-4 | A boss agent can create subtasks and assign them to other agents by name or by capability | P0 — by name since Phase 4; by capability **implemented in Phase 8** (W-5.6): `required_capability` routes to the best eligible agent declaring it |
 | TK-5 | Backup boss takes over when the boss is paused, offline or out of usage. Boss duties are held under a lease like task claims, and the active boss maintains a short goal brief in the KB so a successor can reconstruct intent; a returning boss re-reads the brief before acting | P0 |
 | TK-6 | Optional approval gate on delegation: owner approves a plan before subtasks are released | P0 — plan gate built in Phase 4; per-agent/per-goal hand-off approval mode (delegations held `pending_approval` until the owner approves, default straight through) **implemented in Phase 7** (W-4.7) |
 | TK-7 | Hand-off chains: a result can automatically create the next task for another agent | P1 |

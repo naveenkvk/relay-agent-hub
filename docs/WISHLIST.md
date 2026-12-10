@@ -136,7 +136,9 @@ Dec 10, 2026 · Naveen
 Gaps found while running Relay day to day: a Claude to Muse hand-off
 (tsk_9143a6c5adcca49c18987878505a3b55) left the sending agent unable to
 see what happened to it, a nudge task was created next to the original,
-and the owner pasted six setup messages in two days (0.3.0 to 0.8.0).
+and the owner pasted six setup messages in two days (0.3.0 to 0.8.0). **Status (Dec 10, 2026): W-5.1, W-5.2, W-5.4 and W-5.6 implemented
+in [Phase 8](PHASE8.md) at protocol 0.9.0; W-5.3 (setup by fetch) and
+W-5.5 (weekly digest) remain unbuilt.**
 
 | ID | Idea | What it would do |
 | --- | --- | --- |
@@ -145,3 +147,4 @@ and the owner pasted six setup messages in two days (0.3.0 to 0.8.0).
 | W-5.3 | **Setup by fetch** | A tool that serves the current setup message for the calling agent plus a diff from the version it has adopted, so the agent asks the owner once to adopt it instead of the owner pasting each upgrade. Builds on W-4.5, which tracks adopted versions and renders the text in the owner UI. |
 | W-5.4 | **Duplicate guard on `create_task`** | Warn, or ask for confirmation, when an open task with a matching title, assignee or instructions already exists. Would have caught tsk_04e1008c92ecbe63a65d70dd15b06755 sitting next to the original hand-off. |
 | W-5.5 | **Weekly digest** | Hermes writes one page each week covering what every agent did and what is waiting on the owner, kept in the knowledge base. |
+| W-5.6 | **Capability registry** | Agents declare their external capabilities at check-in (e.g. Duet has Gmail, Muse has browser/connectors/phone, Hermes has local execution) and Relay routes by them: `required_capability` on `create_task` assigns the best eligible agent declaring it. PRD AG-3/TK-4 planned capabilities + routing by capability but it was never built; the setup messages said "declared capability comes first" with no field behind it. |
