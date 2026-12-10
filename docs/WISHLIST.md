@@ -31,6 +31,8 @@ at 0.6.0. W-3.2 (secret rotation) is owner action, still to do.**
 
 Copied from the Wishlist section of the Relay Intent & PRD doc, Dec 9, 2026. Unlike the ideas above, this one is agreed as worth building, but it is not yet scheduled into a phase.
 
+**Status (Dec 10, 2026): implemented in [Phase 6](PHASE6.md), protocol 0.7.0**, following the [W-1 plan](W1-TRUST-PLAN.md). Owner-confirmed Dec 9, 2026: tiers are hermes 1, chatgpt/claude 2, muse 3 (lower = more trusted), and the open question below was answered **yes** — serves are audit-logged as `kb.served` events and the owner page shows each document's "exposed to" list. Two readings of the text above worth recording: W-1.2's default was implemented as "the proposer's tier" (a fact is visible to the proposer and every *equally or more trusted* agent), and W-1.4's routing hints are search stubs — path, title and `visible_to_agent_ids`, never content — shown to tier 1–2 callers, and to tier-3 callers only when the owner enables them. The combination guard (W-1.7) shipped as a once-a-day owner *notice* (threshold 3 sensitive serves in 24h), not an approval gate, per the plan.
+
 **Priority:** P1, before the profile bootstrap or capability aggregation runs on real data.
 
 **Problem.** The owner shares different things with different agents based on how much each is trusted. A single shared knowledge base removes that choice: any fact becomes readable by the least-trusted agent, and once served to a cloud agent it cannot be pulled back. Work data (client, investor or NDA-covered material) could also flow into personal consumer agents.

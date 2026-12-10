@@ -1,6 +1,6 @@
 # Relay — W-1 Trust Tiers & Compartments: Implementation Plan
 
-Dec 9, 2026 · Planned by Muse at Naveen's request. Not built yet.
+Dec 9, 2026 · Planned by Muse at Naveen's request. Built Dec 10, 2026 — see [PHASE6.md](PHASE6.md) for what shipped, including the build's interpretations (compartment-assignment default, tier range 1–3, kb_hygiene left unfiltered).
 
 Implements [W-1](WISHLIST.md#w-1-trust-tiers-and-compartments-for-shared-knowledge)
 (W-1.1–W-1.9). Ships as **Phase 6, protocol 0.7.0** — the KB tools change
