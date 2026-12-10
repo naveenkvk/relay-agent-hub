@@ -107,7 +107,7 @@ async function mcpClient(accessToken: string): Promise<Client> {
   const transport = new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
   });
-  const client = new Client({ name: "phase5-test", version: "0.7.0" });
+  const client = new Client({ name: "phase5-test", version: "0.8.0" });
   await client.connect(transport);
   return client;
 }
@@ -218,8 +218,8 @@ afterAll(async () => {
   hookServer.close();
 });
 
-describe("tool surface (protocol 0.7.0)", () => {
-  it("exposes list_agents / kb_hygiene as reads and replay_task as a write, at protocol 0.7.0", async () => {
+describe("tool surface (protocol 0.8.0)", () => {
+  it("exposes list_agents / kb_hygiene as reads and replay_task as a write, at protocol 0.8.0", async () => {
     const Muse = await mcpClient((await getTokens("Muse")).access_token);
     try {
       const tools = await Muse.listTools();
@@ -228,9 +228,9 @@ describe("tool surface (protocol 0.7.0)", () => {
       expect(byName.get("kb_hygiene")!.annotations?.readOnlyHint).toBe(true);
       expect(byName.get("replay_task")!.annotations?.readOnlyHint).toBe(false);
       const probe = await call(Muse, "check_in", { status: "idle" });
-      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.7.0");
+      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.8.0");
       const health = await (await fetch(`${BASE}/healthz`)).json();
-      expect(health.slice).toBe(6);
+      expect(health.slice).toBe(7);
     } finally {
       await Muse.close();
     }

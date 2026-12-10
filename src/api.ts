@@ -46,6 +46,12 @@ const HTTP_STATUS: Record<HubError["code"], number> = {
   agent_capped: 429,
   approval_rule_invalid: 400,
   trust_invalid: 400,
+  agent_paused: 423,
+  secret_detected: 400,
+  task_pending_approval: 409,
+  review_invalid: 400,
+  wake_invalid: 400,
+  w4_invalid: 400,
 };
 
 function sendHubError(reply: FastifyReply, err: unknown) {
@@ -72,8 +78,18 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
 
   app.post("/api/check-in", async (req, reply) => {
     if (!(await requireHermes(req, reply))) return reply;
-    const b = (req.body ?? {}) as { status?: string; usage?: unknown; kb_cursor?: string };
-    return reply.send(await hub.checkIn(HERMES, b));
+    const b = (req.body ?? {}) as {
+      status?: string;
+      usage?: unknown;
+      kb_cursor?: string;
+      setup?: { protocol_version?: unknown; permissions_accepted?: unknown; permissions_declined?: unknown };
+      wake?: { webhook_url?: unknown; secret?: unknown };
+    };
+    try {
+      return reply.send(await hub.checkIn(HERMES, b));
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
   });
 
   app.get("/api/tasks", async (req, reply) => {
@@ -135,17 +151,21 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
         .status(400)
         .send({ error: "invalid_request", message: "kind ('question' | 'approval') and prompt are required" });
     }
-    const approval = await hub.askOwner(HERMES, {
-      kind: b.kind,
-      prompt: b.prompt,
-      context: b.context,
-      options: b.options,
-      defaultOption: b.default_option,
-      taskId: b.task_id,
-      actionPayload: b.action_payload,
-      category: b.category,
-    });
-    return reply.status(201).send(approval);
+    try {
+      const approval = await hub.askOwner(HERMES, {
+        kind: b.kind,
+        prompt: b.prompt,
+        context: b.context,
+        options: b.options,
+        defaultOption: b.default_option,
+        taskId: b.task_id,
+        actionPayload: b.action_payload,
+        category: b.category,
+      });
+      return reply.status(201).send(approval);
+    } catch (err) {
+      return sendHubError(reply, err);
+    }
   });
 
   app.post("/api/tasks/:id/claim", async (req, reply) => {

@@ -66,6 +66,13 @@ export interface RelayConfig {
   wakeConfig?: Record<string, { wakeMode?: string; expectedCadenceMinutes?: number | null }>;
   /** KB documents not updated within this many days are stale (KB_STALE_DAYS, default 90; Phase 5). */
   kbStaleDays?: number;
+  /**
+   * Low-usage alert threshold in percent (LOW_USAGE_THRESHOLD_PCT,
+   * default 20; Phase 7, W-4.6). This is only the initial default — the
+   * owner can change it on the owner page, where it is stored as data
+   * in relay_settings (key "w4") and wins over this value.
+   */
+  lowUsageThresholdPct?: number;
 }
 
 export const WAKE_MODES = ["scheduled", "background", "local", "none"] as const;
@@ -146,6 +153,10 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig
     kbStaleDays: (() => {
       const n = Number(env.KB_STALE_DAYS ?? 90);
       return Number.isFinite(n) && n > 0 ? Math.floor(n) : 90;
+    })(),
+    lowUsageThresholdPct: (() => {
+      const n = Number(env.LOW_USAGE_THRESHOLD_PCT ?? 20);
+      return Number.isFinite(n) && n > 0 && n < 100 ? n : 20;
     })(),
   };
 }

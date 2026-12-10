@@ -110,7 +110,7 @@ async function mcpClient(accessToken: string): Promise<Client> {
   const transport = new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
   });
-  const client = new Client({ name: "phase6-test", version: "0.7.0" });
+  const client = new Client({ name: "phase6-test", version: "0.8.0" });
   await client.connect(transport);
   return client;
 }
@@ -264,14 +264,14 @@ afterAll(async () => {
   hookServer.close();
 });
 
-describe("tool surface (protocol 0.7.0)", () => {
-  it("check_in speaks protocol 0.7.0, healthz reports slice 6, kb_propose carries the trust fields", async () => {
+describe("tool surface (protocol 0.8.0)", () => {
+  it("check_in speaks protocol 0.8.0, healthz reports slice 7, kb_propose carries the trust fields", async () => {
     const Muse = await mcpClient((await getTokens("Muse")).access_token);
     try {
       const probe = await call(Muse, "check_in", { status: "idle" });
-      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.7.0");
+      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.8.0");
       const health = (await (await fetch(`${BASE}/healthz`)).json()) as { slice: number };
-      expect(health.slice).toBe(6);
+      expect(health.slice).toBe(7);
       const tools = await Muse.listTools();
       const propose = tools.tools.find((t) => t.name === "kb_propose");
       const props = (propose!.inputSchema as { properties: Record<string, unknown> }).properties;

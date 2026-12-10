@@ -22,7 +22,7 @@ at 0.6.0. W-3.2 (secret rotation) is owner action, still to do.**
 | 4 | **Approval rules** | Auto-approve low-risk actions per agent, so the owner's phone only buzzes for what matters. | Yes: AP-5 (P1). **Status: implemented in Phase 5.** |
 | 5 | **Audit and replay** | A timeline of who did what with which context, so a task can be rerun with a different agent. | Partly: ST-4 is the audit log and ST-5 moves a task to another agent. Replaying a finished task with its original context is new. **Status: implemented in Phase 5 (`replay_task`, audit timeline).** |
 | 6 | **Agent handoff chains** | One agent's output becomes the next one's input: for example Dots researches, Duet drafts and Hermes files it locally. | Yes: TK-7 (P1). **Status: already covered by TK-7 hop chains (Phase 4); nothing new built.** |
-| 7 | **Second opinions** | Send the same question to two agents and have the boss compare or merge the answers before they reach the owner. | Partly: TK-8 has a second agent review a result. Asking two agents in parallel and merging their answers is new. **Status: deferred to the next tranche (needs merge semantics).** |
+| 7 | **Second opinions** | Send the same question to two agents and have the boss compare or merge the answers before they reach the owner. | Partly: TK-8 has a second agent review a result. Asking two agents in parallel and merging their answers is new. **Status: review form implemented in Phase 7 (W-4.4 Results inbox + one-click second-agent check); parallel-ask-and-merge still deferred (needs merge semantics).** |
 | 8 | **Budget and usage caps** | A spend and token limit per agent per day, with Relay pausing that agent's work when it hits its cap. | Partly: ST-3 records usage remaining and TK-5 fails over when the boss is out of usage. Owner-set caps that pause work are new. **Status: implemented in Phase 5.** |
 | 9 | **Health checks and failover** | If an agent is down or stuck, Relay reroutes the task and tells the owner once. | Mostly: the check-in protocol marks agents `stale` and `offline` and reassigns unclaimed tasks, TK-3 returns tasks with expired leases, TK-5 covers boss failover and NT-1 alerts on stale agents. Detecting an agent that is stuck while still checking in is new. **Status: mostly covered; stuck-while-checking-in detection is the noted residual, not built.** |
 | 10 | **Knowledge base hygiene** | Stale or conflicting notes get flagged, so agents don't act on old facts. | Partly: KB-3 has the curator resolve conflicts when merging proposals. Flagging notes that have gone stale, or that conflict with notes already merged, is new. **Status: implemented in Phase 5 (`kb_hygiene`).** |
@@ -102,13 +102,16 @@ endpoints. Four fixes, in order:
 
 Dec 10, 2026 · Naveen
 
-A commercial agent hub for the same
-agents Relay coordinates (Muse, Claude Duet, ChatGPT dots). A review on
-Dec 10, 2026 found Relay already covers most of its headline features —
+A Dec 10, 2026 review of commercial agent hubs for the same agents
+Relay coordinates (Muse, Claude Duet, ChatGPT dots) found Relay
+already covers most of their headline features —
 agent status screen (W-2.5/W-2.6), one approval queue with push, the
 Library with per-document visibility (Phase 3 + W-1 tiers), boss
 hand-offs, usage caps, and backups. These are the gaps, in the order
-worth picking up. None are scheduled yet.
+worth picking up. **Status (Dec 10, 2026): all eight implemented in
+[Phase 7](PHASE7.md) at protocol 0.8.0.** W-4.4 also closes wishlist
+#7 (second opinions) in its review form; parallel-ask-and-merge remains
+unbuilt.
 
 | ID | Idea | What it would do |
 | --- | --- | --- |
@@ -121,7 +124,7 @@ worth picking up. None are scheduled yet.
 | W-4.7 | **Hand-off approval mode** | Per agent or per goal, the owner chooses whether boss delegations pass straight through or wait for owner approval first. Relay's plan gate only kicks in after a goal already has several open tasks. |
 | W-4.8 | **One-click owner export** | The owner downloads everything Relay holds — tasks, knowledge base, approvals, audit log — from the owner page. Relay's backups (Phase 4) are server-side only; there is no owner-facing export. |
 
-**Not worth copying:** a shared calendar and shared inbox are
+**Reviewed and not copied:** a shared calendar and shared inbox are
 real features, but big new surfaces, and Relay's agents already
 coordinate through the knowledge base and task list. Per-agent knowledge
 backups matter less too, since Relay's knowledge base is already central.

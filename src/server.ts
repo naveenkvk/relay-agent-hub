@@ -62,6 +62,8 @@ export async function buildApp(
         "Relay: budget cap reached",
         `${cap.agent_id} hit its daily cap (${cap.tasks_completed_today} tasks, ${cap.usage_units_today} usage units today) and is paused until ${cap.resets_at}.`,
       ),
+    // Phase 7 (W-4): pause violations, blocked secrets, low usage.
+    onOwnerAlert: (title, body) => push.notifyOwner(title, body),
   });
   const authGuard = new AuthGuard({ lockoutThreshold: cfg.rateLimitLockoutThreshold ?? 20 });
   app.addHook("onClose", async () => {
@@ -104,7 +106,7 @@ export async function buildApp(
   });
   registerOwnerPages(ownerApp, cfg, hub, push, store, authGuard);
 
-  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 6 }));
+  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 7 }));
   // The owner pages are NOT on this port (W-3.1) — /spike/status and
   // /owner/ live on the owner port. The paths below are informational.
   app.get("/", async () => ({ service: "relay", mcp: "/mcp", status: "/spike/status", owner: "/owner/" }));

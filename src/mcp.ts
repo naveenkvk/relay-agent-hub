@@ -39,6 +39,8 @@ const taskViewSchema = {
   replay_of: z.string().nullable(),
   replayed_as: z.string().nullable(),
   kb_refs: z.array(z.string()).nullable(),
+  review_of: z.string().nullable(),
+  handoff_approval_id: z.string().nullable(),
   created_at: z.string(),
   completed_at: z.string().nullable(),
 };
@@ -141,7 +143,7 @@ export function buildMcpServer(hub: Hub): McpServer {
     {
       title: "Check in with Relay",
       description:
-        "Report your status to Relay and receive your assigned tasks, answered questions, knowledge changes since your cursor, and Relay's protocol version.",
+        "Report your status to Relay and receive your assigned tasks, answered questions, knowledge changes since your cursor, and Relay's protocol version. Include setup {protocol_version, permissions_accepted, permissions_declined} on every check-in (W-4.5), usage {remaining_pct, resets_at, units} when you know it, and wake {webhook_url, secret} once to register for signed wake events (W-4.2). If the reply has paused: true with a pause object, the owner has paused you: stop and take no new work.",
       annotations: { readOnlyHint: true },
       inputSchema: {
         status: z.string().optional().describe("working | idle | blocked"),
@@ -153,6 +155,21 @@ export function buildMcpServer(hub: Hub): McpServer {
           })
           .optional(),
         kb_cursor: z.string().optional(),
+        setup: z
+          .object({
+            protocol_version: z.string().describe("The setup-message protocol version you have adopted, e.g. 0.8.0."),
+            permissions_accepted: z.array(z.string()).optional(),
+            permissions_declined: z.array(z.string()).optional(),
+          })
+          .optional()
+          .describe("Setup acknowledgement (W-4.5): report on every check-in."),
+        wake: z
+          .object({
+            webhook_url: z.string().describe("Your https webhook URL for wake events (http only for localhost/tailnet)."),
+            secret: z.string().describe("A long random secret you generate and keep; Relay signs wake events with it. Never share it elsewhere."),
+          })
+          .optional()
+          .describe("Wake subscription (W-4.2): register once; Relay POSTs a signed wake event when work arrives."),
       },
       outputSchema: {
         protocol_version: z.string(),
@@ -192,9 +209,27 @@ export function buildMcpServer(hub: Hub): McpServer {
               wake_mode: z.string(),
               expected_cadence_minutes: z.number().nullable(),
               stale: z.boolean(),
+              paused: z.boolean(),
+              pause_violation_at: z.string().nullable(),
+              wake_registered: z.boolean(),
+              setup_protocol_version: z.string().nullable(),
+              setup_stale: z.boolean(),
+              setup_permissions: z
+                .object({ accepted: z.array(z.string()), declined: z.array(z.string()) })
+                .nullable(),
+              usage_remaining_pct: z.number().nullable(),
+              usage_resets_at: z.string().nullable(),
             }),
           )
           .optional(),
+        pause: z
+          .object({
+            owner_paused: z.boolean(),
+            pause_all: z.boolean(),
+            paused_at: z.string().nullable(),
+          })
+          .optional()
+          .describe("Present when the owner has paused you (W-4.1): stop, take no new work."),
         budget: z
           .object({
             agent_id: z.string(),
@@ -209,11 +244,15 @@ export function buildMcpServer(hub: Hub): McpServer {
       },
     },
     async (args, extra) => {
-      const out = await hub.checkIn(agentFrom(extra), args);
-      return {
-        content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],
-        structuredContent: out,
-      };
+      try {
+        const out = await hub.checkIn(agentFrom(extra), args);
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }],
+          structuredContent: out,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
     },
   );
 
@@ -617,6 +656,16 @@ export function buildMcpServer(hub: Hub): McpServer {
             wake_mode: z.string(),
             expected_cadence_minutes: z.number().nullable(),
             stale: z.boolean(),
+            paused: z.boolean(),
+            pause_violation_at: z.string().nullable(),
+            wake_registered: z.boolean(),
+            setup_protocol_version: z.string().nullable(),
+            setup_stale: z.boolean(),
+            setup_permissions: z
+              .object({ accepted: z.array(z.string()), declined: z.array(z.string()) })
+              .nullable(),
+            usage_remaining_pct: z.number().nullable(),
+            usage_resets_at: z.string().nullable(),
             completed_count: z.number(),
             success_count: z.number(),
             failure_count: z.number(),

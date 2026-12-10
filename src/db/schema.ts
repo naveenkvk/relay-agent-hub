@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { bigint, boolean, check, customType, integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, customType, doublePrecision, integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
 
 /**
  * Relay schema (Postgres). Phase 1: agents, check-ins, tasks with leases,
@@ -15,7 +15,10 @@ import { bigint, boolean, check, customType, integer, jsonb, pgTable, serial, te
  * per-agent budget caps. Phase 6 adds W-1 trust tiers and compartments:
  * a trust tier per agent, sensitivity tier / allowed agents / compartment
  * / categories on KB documents and proposals, task KB references (W-1.6),
- * and an owner-settings table for the trust knobs.
+ * and an owner-settings table for the trust knobs. Phase 7 (W-4) adds
+ * the owner kill switch, wake subscriptions, setup acknowledgement,
+ * last-reported usage on agents, and review / hand-off-approval linkage
+ * on tasks.
  */
 
 export const agents = pgTable("agents", {
@@ -34,6 +37,44 @@ export const agents = pgTable("agents", {
    * (hermes 1, chatgpt/claude/dots/duet 2, muse 3, anything else 3).
    */
   trustTier: integer("trust_tier"),
+  /**
+   * Owner kill switch (Phase 7, W-4.1): true while the owner has paused
+   * this agent individually. The pause-all flag lives in relay_settings
+   * (key "w4"); effective pause is either one. `pauseViolationAt` is the
+   * last time this agent tried to claim, or completed, work while paused
+   * in the current pause episode; `pauseViolationNotifiedAt` dedupes the
+   * owner notification to once per episode. Both clear on resume.
+   */
+  paused: boolean("paused").notNull().default(false),
+  pausedAt: timestamp("paused_at", { withTimezone: true }),
+  pauseViolationAt: timestamp("pause_violation_at", { withTimezone: true }),
+  pauseViolationNotifiedAt: timestamp("pause_violation_notified_at", { withTimezone: true }),
+  /**
+   * Wake subscription (Phase 7, W-4.2): the agent-registered webhook URL
+   * Relay POSTs a signed wake event to when work arrives, and the shared
+   * secret it signs with (HMAC-SHA256 over timestamp + "." + body). The
+   * secret is a credential: it is never rendered, exported, or returned
+   * to any agent.
+   */
+  wakeWebhookUrl: text("wake_webhook_url"),
+  wakeSecret: text("wake_secret"),
+  /**
+   * Setup acknowledgement (Phase 7, W-4.5): the setup-message protocol
+   * version this agent last reported adopting at check-in, and the
+   * permissions it reported accepting / declining. Null = never reported.
+   */
+  setupProtocolVersion: text("setup_protocol_version"),
+  setupPermissions: jsonb("setup_permissions").$type<{ accepted: string[]; declined: string[] }>(),
+  setupReportedAt: timestamp("setup_reported_at", { withTimezone: true }),
+  /**
+   * Last-reported usage (Phase 7, W-4.6): denormalized from the check-in
+   * `usage` object so the owner pages can show it without scanning
+   * check_ins. `lowUsageAlerted` is the alert state machine: set when the
+   * owner is notified of a threshold crossing, cleared on recovery.
+   */
+  lastUsageRemainingPct: doublePrecision("last_usage_remaining_pct"),
+  lastUsageResetsAt: timestamp("last_usage_resets_at", { withTimezone: true }),
+  lowUsageAlerted: boolean("low_usage_alerted").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -50,7 +91,7 @@ export const tasks = pgTable("tasks", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
   instructions: text("instructions").notNull(),
-  /** open | claimed | done */
+  /** open | claimed | done | pending_approval | cancelled (Phase 7, W-4.7) */
   status: text("status").notNull().default("open"),
   createdByAgentId: text("created_by_agent_id").notNull(),
   assigneeAgentId: text("assignee_agent_id"),
@@ -74,6 +115,18 @@ export const tasks = pgTable("tasks", {
    * the refs the claimer may see and names the rest. Null = no refs.
    */
   kbRefs: text("kb_refs").array(),
+  /**
+   * Review linkage (Phase 7, W-4.4): when this task is a second-agent
+   * review, the finished task it reviews. The review's result summary is
+   * the verdict; the Results page joins on this column. Null otherwise.
+   */
+  reviewOf: text("review_of"),
+  /**
+   * Hand-off approval (Phase 7, W-4.7): the approvals-table row gating
+   * this task while it sits in `pending_approval`. Owner approval opens
+   * the task; denial or expiry cancels it. Null for ordinary tasks.
+   */
+  handoffApprovalId: text("handoff_approval_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   completedAt: timestamp("completed_at", { withTimezone: true }),
