@@ -36,6 +36,13 @@
       "when": 1796845639002,
       "tag": "0004_phase5-wishlist",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796865495734,
+      "tag": "0005_phase6-trust",
+      "breakpoints": true
     }
   ]
 }

@@ -12,7 +12,10 @@ import { bigint, boolean, check, customType, integer, jsonb, pgTable, serial, te
  * (parent/goal/hop count, TK-4/TK-6/TK-10), and the wake registry on
  * agents (AG-1). Phase 5 adds the wishlist tranche: approval rules
  * (AP-5), task replay links, the append-only audit log (ST-4), and
- * per-agent budget caps.
+ * per-agent budget caps. Phase 6 adds W-1 trust tiers and compartments:
+ * a trust tier per agent, sensitivity tier / allowed agents / compartment
+ * / categories on KB documents and proposals, task KB references (W-1.6),
+ * and an owner-settings table for the trust knobs.
  */
 
 export const agents = pgTable("agents", {
@@ -25,6 +28,12 @@ export const agents = pgTable("agents", {
   wakeMode: text("wake_mode"),
   /** Expected minutes between check-ins; null = no expectation, never stale. */
   expectedCadenceMinutes: integer("expected_cadence_minutes"),
+  /**
+   * Trust tier (Phase 6, W-1.1): 1 = most trusted. Owner-set; null until
+   * set, in which case the hub falls back to the per-agent seed default
+   * (hermes 1, chatgpt/claude/dots/duet 2, muse 3, anything else 3).
+   */
+  trustTier: integer("trust_tier"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -59,6 +68,12 @@ export const tasks = pgTable("tasks", {
   replayOf: text("replay_of"),
   /** The most recent replay clone of this task, when one exists. */
   replayedAs: text("replayed_as"),
+  /**
+   * KB references (Phase 6, W-1.6): document paths the creator attached
+   * as need-to-know context. At claim time the hub embeds the bodies of
+   * the refs the claimer may see and names the rest. Null = no refs.
+   */
+  kbRefs: text("kb_refs").array(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   completedAt: timestamp("completed_at", { withTimezone: true }),
@@ -178,6 +193,19 @@ export const kbDocuments = pgTable("kb_documents", {
   version: integer("version").notNull().default(1),
   /** owner | curated | external */
   trust: text("trust").notNull().default("curated"),
+  /**
+   * Sensitivity tier (Phase 6, W-1.2): 1 = most restricted. An agent with
+   * trust tier T may read this document iff T <= sensitivity_tier, or the
+   * agent is named in allowed_agents — and only within a compartment the
+   * agent is assigned to (W-1.5).
+   */
+  sensitivityTier: integer("sensitivity_tier").notNull().default(3),
+  /** Agent ids granted read access regardless of tier (W-1.2). */
+  allowedAgents: text("allowed_agents").array().notNull().default([]),
+  /** Compartment (Phase 6, W-1.5): personal | work. No cross-compartment reads. */
+  compartment: text("compartment").notNull().default("personal"),
+  /** Category tags (Phase 6): the combination guard (W-1.7) watches the sensitive ones. */
+  categories: text("categories").array().notNull().default([]),
   /** The agent whose content this version carries (the proposal's author). */
   updatedByAgentId: text("updated_by_agent_id").notNull(),
   searchVector: tsvector("search_vector"),
@@ -209,6 +237,18 @@ export const kbProposals = pgTable("kb_proposals", {
   body: text("body").notNull(),
   /** For updates: the document version the proposer based the edit on. */
   baseVersion: integer("base_version"),
+  /**
+   * Trust fields (Phase 6, W-1.2): the sensitivity the document will carry
+   * when this proposal is applied. Null on pre-Phase-6 rows; the hub
+   * resolves null to the proposer's tier at read time.
+   */
+  sensitivityTier: integer("sensitivity_tier"),
+  /** Agent ids granted read access regardless of tier, once applied (W-1.2). */
+  allowedAgents: text("allowed_agents").array().notNull().default([]),
+  /** Compartment the document will live in, once applied (W-1.5). */
+  compartment: text("compartment").notNull().default("personal"),
+  /** Category tags the document will carry, once applied (W-1.7). */
+  categories: text("categories").array().notNull().default([]),
   /** pending | applied | rejected */
   status: text("status").notNull().default("pending"),
   decidedByAgentId: text("decided_by_agent_id"),
@@ -268,6 +308,19 @@ export const auditEvents = pgTable("audit_events", {
   target: text("target").notNull(),
   detail: jsonb("detail"),
   at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * Owner settings that are data, not environment (Phase 6): a tiny
+ * key/value table. The one row today is key "trust" — the W-1 knobs the
+ * owner sets on the owner page (search-stub policy, combination-guard
+ * threshold and exemptions, per-agent compartment assignments). No
+ * agent-facing surface can write here.
+ */
+export const relaySettings = pgTable("relay_settings", {
+  key: text("key").primaryKey(),
+  value: jsonb("value"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
 // --- Orchestration (Phase 4: TK-5) ---

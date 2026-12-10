@@ -45,6 +45,7 @@ const HTTP_STATUS: Record<HubError["code"], number> = {
   task_not_done: 409,
   agent_capped: 429,
   approval_rule_invalid: 400,
+  trust_invalid: 400,
 };
 
 function sendHubError(reply: FastifyReply, err: unknown) {

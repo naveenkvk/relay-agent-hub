@@ -4,7 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { RelayConfig } from "./config.js";
 import type { RelayStore } from "./db/store.js";
 import { AuthGuard, clientIp, safeEqual } from "./auth-guard.js";
-import { Hub, type AgentCapView, type ApprovalRuleView, type ApprovalView } from "./hub.js";
+import { Hub, type AgentCapView, type AgentTrustView, type ApprovalRuleView, type ApprovalView, type TrustSettings } from "./hub.js";
 import type { PushService } from "./push.js";
 
 /**
@@ -293,6 +293,31 @@ function phase5Section(rules: ApprovalRuleView[], caps: AgentCapView[]): string 
 <p><button type="submit">Save cap</button></p></form></section>`;
 }
 
+function trustSection(agents: AgentTrustView[], settings: TrustSettings): string {
+  const agentRows = agents
+    .map(
+      (a) =>
+        `<tr><td>${esc(a.label)}</td><td>${esc(a.agent_id)}</td><td>${a.trust_tier}</td><td>${esc(a.compartments.join(", "))}</td></tr>`,
+    )
+    .join("");
+  return `<h2>Trust tiers &amp; compartments (Phase 6, W-1)</h2>
+<p class="meta">Tier 1 is most trusted. An agent reads a KB document only within its own compartments, and only when its tier is at least as trusted as the document's sensitivity (or it is named in the document's allowed agents). Tiers and compartments are yours alone — no agent can change them.</p>
+<table><tr><th>Agent</th><th>ID</th><th>Trust tier</th><th>Compartments</th></tr>${agentRows || '<tr><td colspan="4">no agents yet</td></tr>'}</table>
+<section class="card"><form method="post" action="/owner/trust/tier">
+<label>Agent id<br><input type="text" name="agent_id" required></label>
+<label>Trust tier (1–3)<br><input type="text" name="trust_tier" inputmode="numeric" required></label>
+<p><button type="submit">Save tier</button></p></form></section>
+<section class="card"><form method="post" action="/owner/trust/compartments">
+<label>Agent id<br><input type="text" name="agent_id" required></label>
+<label>Compartments (comma-separated: personal, work — blank restores the default)<br><input type="text" name="compartments"></label>
+<p><button type="submit">Save compartments</button></p></form></section>
+<section class="card"><form method="post" action="/owner/trust/settings">
+<label>Combination guard: distinct sensitive documents (travel, location, routine, people) an agent below tier 1 may be served in 24h before you are notified<br><input type="text" name="guard_threshold" inputmode="numeric" value="${settings.guard_threshold}"></label>
+<label>Guard-exempt agent ids (comma-separated)<br><input type="text" name="guard_exempt_agents" value="${esc(settings.guard_exempt_agents.join(", "))}"></label>
+<label class="opt"><input type="checkbox" name="search_stubs_for_tier3" value="1"${settings.search_stubs_for_tier3 ? " checked" : ""}> Let tier-3 agents see routing-hint stubs (path + title only) in KB search</label>
+<p><button type="submit">Save trust settings</button></p></form></section>`;
+}
+
 function renderPage(
   pending: ApprovalView[],
   decided: ApprovalView[],
@@ -305,6 +330,7 @@ function renderPage(
     failures: 0,
     threshold: 20,
   },
+  trust: { agents: AgentTrustView[]; settings: TrustSettings } | null = null,
 ): string {
   // W-3.3: while the global login lockout is active, failed logins answer
   // 429; the owner clears it from here (a correct password still signs in).
@@ -397,6 +423,7 @@ ${lockoutBanner}
 <p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a></p>
 ${pushSection}
 ${phase5Section(rules, caps)}
+${trust ? trustSection(trust.agents, trust.settings) : ""}
 <h2>Waiting on you</h2>
 ${pending.map(pendingCard).join("") || "<p>Nothing pending. 🎉</p>"}
 <h2>Decided</h2>
@@ -523,12 +550,14 @@ export function registerOwner(
       const { pending, decided } = await hub.listApprovals();
       const rules = await hub.listApprovalRules();
       const caps = await hub.listAgentCaps();
+      const trustAgents = await hub.listAgentTrust();
+      const trustSettings = await hub.getTrustSettings();
       return reply.type("text/html").send(
         renderPage(pending, decided, push.enabled, Boolean(push.publicKey), rules, caps, {
           locked: authGuard.isLocked(),
           failures: authGuard.failuresInWindow(),
           threshold: cfg.rateLimitLockoutThreshold ?? 20,
-        }),
+        }, { agents: trustAgents, settings: trustSettings }),
       );
     });
 
@@ -578,6 +607,55 @@ export function registerOwner(
         } catch {
           // Invalid cap input: back to the page, nothing stored.
         }
+      }
+      return reply.status(303).header("Location", "/owner/").send();
+    });
+
+    // Trust tiers & compartments (Phase 6, W-1): owner-only, like
+    // everything on this page. Invalid input stores nothing.
+    scope.post("/owner/trust/tier", async (req, reply) => {
+      const b = (req.body ?? {}) as { agent_id?: string; trust_tier?: string };
+      const tier = b.trust_tier ? Number(b.trust_tier) : NaN;
+      if (b.agent_id && Number.isInteger(tier)) {
+        try {
+          await hub.setAgentTrustTier(b.agent_id, tier);
+        } catch {
+          // Invalid tier: back to the page, nothing stored.
+        }
+      }
+      return reply.status(303).header("Location", "/owner/").send();
+    });
+
+    scope.post("/owner/trust/compartments", async (req, reply) => {
+      const b = (req.body ?? {}) as { agent_id?: string; compartments?: string };
+      if (b.agent_id) {
+        try {
+          await hub.setAgentCompartments(
+            b.agent_id,
+            (b.compartments ?? "").split(",").map((x) => x.trim()).filter(Boolean),
+          );
+        } catch {
+          // Invalid input: back to the page, nothing stored.
+        }
+      }
+      return reply.status(303).header("Location", "/owner/").send();
+    });
+
+    scope.post("/owner/trust/settings", async (req, reply) => {
+      const b = (req.body ?? {}) as {
+        guard_threshold?: string;
+        guard_exempt_agents?: string;
+        search_stubs_for_tier3?: string;
+      };
+      const threshold = b.guard_threshold ? Number(b.guard_threshold) : NaN;
+      try {
+        await hub.setTrustSettings({
+          guard_threshold: Number.isInteger(threshold) && threshold >= 1 ? threshold : undefined,
+          guard_exempt_agents: (b.guard_exempt_agents ?? "").split(",").map((x) => x.trim()).filter(Boolean),
+          search_stubs_for_tier3: b.search_stubs_for_tier3 === "1",
+        });
+      } catch {
+        // Invalid input: back to the page, nothing stored.
       }
       return reply.status(303).header("Location", "/owner/").send();
     });
