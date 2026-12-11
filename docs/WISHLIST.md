@@ -219,3 +219,31 @@ routing review. No protocol change needed; reports flow through
 existing kb_propose / post_result. Open question: whether daily
 self-reports should be KB proposals or task results to the boss —
 starting with proposals, revisit if curation load grows.**
+
+## W-9: Semantic knowledge-base search
+
+Dec 11, 2026 · Naveen (approved by voice, trial first)
+
+KB search today is keyword-based. Semantic search would find facts by
+meaning ("what does Naveen prefer for travel" matching notes that never
+use those words). An embedding model is not an LLM: a small model
+(~100 MB class, e.g. all-MiniLM / bge-small / nomic-embed) turns each
+KB document into a vector; vectors live in Postgres (pgvector) next to
+the documents, and kb_search ranks by vector similarity blended with
+keyword results. Trust tiers and compartments must filter before
+ranking — a restricted document must never surface, not even as a
+similarity stub beyond what W-1 already allows.
+
+**Gate (Naveen, Dec 11): trial before building.** Hermes first installs
+a local embedding runtime on the 2014 MacBook (8 GB RAM, already
+running Relay's Docker stack) and benchmarks it — install path that
+works on that macOS, RAM footprint, latency per document and per
+query, memory pressure with Relay running. Only if the Mac supports
+it comfortably do we build it into Relay. No cloud embedding API: KB
+content stays on the Mac, and the $0 constraint holds.
+
+| ID | Idea | What it would do |
+| --- | --- | --- |
+| W-9.1 | **Embedding trial on the Mac (Hermes)** | Install a small embedding model + runtime (llama.cpp embedding mode, ONNX/fastembed, or similar), embed a KB-sized sample corpus, report versions, RAM, latency, and headroom alongside the Relay stack. Reversible; do not disturb the deployment. |
+| W-9.2 | **Vector storage + indexing** | pgvector in the existing Postgres; embed on kb_apply/curation, backfill existing documents, re-embed on edit. Model name + dimension recorded per vector so a model swap is a re-index, not a migration crisis. |
+| W-9.3 | **Hybrid kb_search** | Blend vector similarity with keyword ranking; tier/compartment filtering before ranking; search stubs unchanged for restricted docs. Degrade gracefully to keyword-only when the embedding runtime is down. |
