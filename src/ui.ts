@@ -87,9 +87,26 @@ export const SHARED_CSS = `
 .chip.active{background:#1e293b;color:#fff}
 details{margin:.4rem 0}summary{cursor:pointer;color:#475569}
 .goal-tree{list-style:none;padding-left:1.1rem}.goal-tree>li{margin:.25rem 0}
+/* Relevance-first owner pages: attention on top, reference material
+   (settings, trust, audit) collapsed at the bottom. */
+.summary-strip .stat.attention{border-color:#f59e0b;background:#fffbeb}
+.summary-strip .stat.attention .num{color:#92400e}
+.banner{border:1px solid #f59e0b;background:#fffbeb;border-radius:.6rem;padding:.8rem 1rem;margin:0 0 1rem}
+.banner.danger{border-color:#dc2626;background:#fef2f2}
+details.section{border:1px solid #cbd5e1;border-radius:.6rem;padding:.7rem 1rem;margin:0 0 .8rem}
+details.section>summary{font-weight:600;font-size:1.05rem;color:inherit}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+@media (max-width:40rem){
+  .agent-card{display:block;margin-right:0;min-width:0}
+  .summary-strip .stat{flex:1 1 40%;min-width:0}
+}
 @media (prefers-color-scheme: dark){
   body{background:#0f172a;color:#e2e8f0}
-  .card,.agent-card,.summary-strip .stat{border-color:#334155;background:#1e293b}
+  .card,.agent-card,.summary-strip .stat,details.section{border-color:#334155;background:#1e293b}
+  .summary-strip .stat.attention{border-color:#b45309;background:#451a03}
+  .summary-strip .stat.attention .num{color:#fcd34d}
+  .banner{border-color:#b45309;background:#451a03}
+  .banner.danger{border-color:#dc2626;background:#450a0a}
   pre{background:#0f172a;color:#e2e8f0}
   button,.chip{background:#1e293b;color:#e2e8f0;border-color:#475569}
   button.approve{background:#16a34a;color:#fff;border-color:#16a34a}
