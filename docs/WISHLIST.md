@@ -175,3 +175,21 @@ describe registering an agent with a type, and AG-2 (setup messages) is
 built. The tile gallery with presets for named third-party agents (Grok,
 Wajo, OpenClaw), the database registry replacing the code list, and the
 live first-check-in confirmation are new.
+
+## W-7: Owner front-end enhancements
+
+Dec 11, 2026 · Naveen
+
+Filed alongside the relevance-first owner-page redesign (approvals and
+needs-attention items first, audit log last and collapsed). These go
+further than reordering: they change what the pages compute and show.
+**Recommended first tranche: W-7.1, W-7.2 and W-7.3** — they close the
+"waiting on me / quietly broken" gaps the redesign only surfaces.
+
+| ID | Idea | What it would do |
+| --- | --- | --- |
+| W-7.1 | **Unified "needs you" queue** | Approvals, `ask_owner` questions and results awaiting owner review in one list at the top of the owner page, oldest first, instead of scattered sections (approvals on /owner/, reviews in the Results inbox). One queue, one count, nothing waiting invisibly. **Recommended first tranche.** |
+| W-7.2 | **Stale-agent warnings** | Agent cards show last check-in age and adopted setup protocol version with a clear flag when an agent is behind or stale, so a lagging agent is obvious at a glance. Motivating example: Dots sat on an old setup version unnoticed while the other agents adopted 0.8.0/0.9.0. **Recommended first tranche.** |
+| W-7.3 | **Stuck-task highlighting** | Tasks claimed too long, or unclaimed past their due time, get flagged on the status page (and counted in the attention area) instead of sitting silently in the goal tree. **Recommended first tranche.** |
+| W-7.4 | **Recurring-jobs view** | Per-agent recurring jobs with cadence, from the Dec 10, 2026 census: Hermes — daily AI news top-5 at 7:00 AM ET, Relay check-in every 30 minutes; Duet/Claude — hourly check-in at :13, ~8:37 AM morning brief, check-ins at 8:07/2:07/8:07, plus 1 paused W-3 watch; Dots — unreported as of Dec 10. Open question: the data source — agents declare their jobs at check-in (stays current, needs a protocol field) versus a static KB doc the owner curates (no protocol change, goes stale). |
+| W-7.5 | **Copy-setup button per agent** | One-tap copy of each agent's current setup message from its card on the owner page. The manual fallback for W-5.3 (setup by fetch): until agents can fetch their own setup, the owner pastes it in one tap instead of opening the settings section. |
