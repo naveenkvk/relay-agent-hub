@@ -13,6 +13,11 @@ import { PROTOCOL_VERSION } from "./hub.js";
  * The messages are final and paste-ready: the only per-agent fields are
  * the agent's own name/role/tier, which the generator fills in. There
  * are no placeholders for the owner to edit.
+ *
+ * Phase 9 (W-6.4): agents added from the onboarding page get a message
+ * generated from the same canonical template (`setupMessageForRegistry`),
+ * with their registry role, tier, compartments and tool permissions
+ * filled in. The four incumbents keep their tailored texts.
  */
 
 export const SETUP_AGENTS = [
@@ -24,30 +29,30 @@ export const SETUP_AGENTS = [
 
 const PERMISSIONS: Record<string, string[]> = {
   muse: [
-    "check_in", "create_task", "claim_task", "post_result", "ask_owner",
+    "check_in", "boss_status", "create_task", "claim_task", "post_result", "ask_owner",
     "kb_read", "kb_search", "kb_propose", "boss_claim", "list_agents",
     "replay_task", "kb_hygiene", "get_task", "list_delegated_tasks",
   ],
   chatgpt: [
-    "check_in", "create_task", "claim_task", "post_result", "ask_owner",
+    "check_in", "boss_status", "create_task", "claim_task", "post_result", "ask_owner",
     "kb_read", "kb_search", "kb_propose", "boss_claim", "list_agents",
     "replay_task", "get_task", "list_delegated_tasks",
   ],
   claude: [
-    "check_in", "create_task", "claim_task", "post_result", "ask_owner",
+    "check_in", "boss_status", "create_task", "claim_task", "post_result", "ask_owner",
     "kb_read", "kb_search", "kb_propose", "replay_task", "get_task",
     "list_delegated_tasks",
   ],
   hermes: [
-    "check_in", "create_task", "claim_task", "post_result", "ask_owner",
+    "check_in", "boss_status", "create_task", "claim_task", "post_result", "ask_owner",
     "kb_read", "kb_search", "kb_propose", "kb_apply", "kb_reject",
     "kb_hygiene", "replay_task", "list_agents", "get_task",
     "list_delegated_tasks",
   ],
 };
 
-function permissionsLine(agentId: string): string {
-  const perms = PERMISSIONS[agentId] ?? PERMISSIONS.claude;
+function permissionsLine(agentId: string, override?: string[] | null): string {
+  const perms = override ?? PERMISSIONS[agentId] ?? PERMISSIONS.claude;
   return perms.map((p) => `"${p}"`).join(", ");
 }
 
@@ -60,10 +65,10 @@ const CAPABILITY_EXAMPLES: Record<string, string> = {
 };
 
 /** Rules every agent shares, worded once. 0.8.0 rules keep their version tag. */
-function sharedRules(agentId: string): string {
+function sharedRules(agentId: string, permissionsOverride?: string[] | null): string {
   return [
     `Setup acknowledgement (new in 0.8.0): on every check-in, include ` +
-      `setup: {protocol_version: "${PROTOCOL_VERSION}", permissions_accepted: [${permissionsLine(agentId)}], ` +
+      `setup: {protocol_version: "${PROTOCOL_VERSION}", permissions_accepted: [${permissionsLine(agentId, permissionsOverride)}], ` +
       `permissions_declined: []} — move any permission you cannot or will not use into permissions_declined ` +
       `instead of silently dropping it. Relay shows me which setup version each agent has adopted, so this ` +
       `is how I know the new rules reached you.`,
@@ -100,6 +105,7 @@ function sharedRules(agentId: string): string {
     `Delegation feedback (new in ${PROTOCOL_VERSION}): when you create a task for another agent, you can now follow it. get_task {task_id} reads the status of a task you created or that is assigned to you (claimed/completed timestamps, result summary when done); list_delegated_tasks {status?, limit?} lists what you have delegated, newest first. And results come back to you: your check-in reply carries delegated_results — results posted for tasks you created, each delivered exactly once — so act on them when they arrive instead of polling. A task you created and completed yourself never appears there.`,
     `Duplicate guard (new in ${PROTOCOL_VERSION}): create_task is refused with a duplicate_task error when an open, claimed or pending-approval task for the same assignee already has the same title (case/whitespace-insensitive) or identical instructions. The error names the existing task — read it with get_task and work that one, or pass force: true only when a second copy is genuinely intended.`,
     `Capability registry (new in ${PROTOCOL_VERSION}): declare your real external capabilities at check-in with capabilities: [{name: "<snake_case tag>", detail: "<optional one-liner>"}] — for you, for example: ${CAPABILITY_EXAMPLES[agentId] ?? CAPABILITY_EXAMPLES.claude}. Declare only what you truly have in your current environment, and re-declare whenever that changes: a check-in carrying capabilities replaces your stored list, one without it leaves the list unchanged. Relay routes by these declarations — create_task with required_capability and no assignee assigns the best-track-record non-paused agent declaring that capability (never the creator), and naming an assignee who has not declared it is refused with capability_mismatch. list_agents and the boss roster show every agent's declared capabilities.`,
+    `Agent registry and tool permissions (new in ${PROTOCOL_VERSION}): Relay now keeps a registry entry for every agent — role, trust tier, compartments and a tool-permission allow-list the owner controls from the onboarding page. Calls outside your allow-list are refused with a tool_not_permitted error naming the tools you may use (check_in always works, so you can always learn your restrictions); if that happens, work within the list and tell me which tool you needed instead of retrying. If the owner retires an agent, its grants are revoked and further calls answer agent_retired. New agents start read-only at the least-trusted tier until the owner widens them after a first check-in.`,
     `Usage reporting: when you know it, include usage: {remaining_pct, resets_at, units} in check-ins ` +
       `(units = usage consumed since your last check-in, counted against any daily cap I set). Relay shows ` +
       `me each agent's remaining usage and alerts me once when an agent runs low, so reporting it keeps you ` +
@@ -181,6 +187,46 @@ Never invent ids — use only ids Relay returned to you. If a Relay call fails, 
  * tailored text; the pre-rename ids (dots, duet) map to their agents;
  * anything else gets the async-agent text with its own id named.
  */
+export type RegistrySetupInfo = {
+  agent_id: string;
+  label: string;
+  role: string | null;
+  trust_tier: number;
+  compartments: string[];
+  tool_permissions: string[] | null;
+  transport: string | null;
+  auth_method: string | null;
+};
+
+/**
+ * The setup message for a registry agent without a tailored text
+ * (W-6.4): the canonical async-agent rules with the agent's registry
+ * facts filled in — id, label, role, tier, compartments and the exact
+ * tool allow-list it was granted.
+ */
+export function setupMessageForRegistry(info: RegistrySetupInfo): string {
+  const perms = info.tool_permissions;
+  const permLine = perms
+    ? perms.map((p) => `"${p}"`).join(", ")
+    : "every Relay tool (no allow-list set)";
+  const transportLine =
+    info.transport === "rest"
+      ? `You connect over Relay's REST API on the tailnet with your bearer token (POST /api/check-in and friends; the token was shown to me once — never send it back to Relay in any field).`
+      : `You connect over MCP as a custom connector.`;
+  return `You are connected to Relay, my personal agent hub, as ${info.label} (your Relay agent id is "${info.agent_id}", role: ${info.role ?? "async"}). Relay speaks protocol ${PROTOCOL_VERSION}. ${transportLine} Standing rules:
+
+1. Whenever you start work for me, and whenever I ask you to check in, call check_in with status "idle" (or "working" if you are mid-task). Remember the next_kb_cursor from each reply and pass it back as kb_cursor next time; kb_changes tells you which knowledge-base documents changed since you last looked. Tasks assigned to you appear in the check-in reply: claim_task, do the work, then post_result with a clear summary — within the tools you are permitted (below). If a task needs a decision only I can make, use ask_owner and stop; my answer arrives in a later check-in's answers. An approved approval returns the exact payload I approved; execute it exactly as written.
+2. The boss field in your check-in names the current boss. Unless your role says otherwise, you are not the boss and never claim the boss lease — route requests for new work to me or to the boss, and just work your own tasks.
+3. Relay has a shared knowledge base: kb_search to find, kb_read to fetch — check it before answering from memory about my preferences, decisions or ongoing topics. If kb_propose is in your permitted tools, share durable learnings with it (kind "create", or "update" with the base_version you read); a proposal is not a write — Hermes curates the KB, and profile/ and decisions/ additionally need my approval.
+4. Trust tiers: you are trust tier ${info.trust_tier} (1 = most trusted, 3 = least), compartments: ${info.compartments.join(", ") || "personal"}. You see a KB document only within your compartments and when its sensitivity tier is at or below your trust level (or you are named in its allowed_agents). A kb_read answering kb_not_found may mean "restricted", not "missing" — do not conclude a fact does not exist; ask me or route that part to an agent who can see it.
+5. Your permitted tools are exactly: ${permLine}. Anything else answers tool_not_permitted — work within the list and tell me what you needed instead of retrying.
+
+New in ${PROTOCOL_VERSION} — these apply to you as they do to every agent:
+${sharedRules(info.agent_id, info.tool_permissions)}
+
+Never invent ids — use only ids Relay returned to you. If a Relay call fails, tell me the error rather than working around it silently.`;
+}
+
 export function setupMessageFor(agentId: string): string {
   switch (agentId.trim().toLowerCase()) {
     case "muse":

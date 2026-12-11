@@ -264,14 +264,14 @@ afterAll(async () => {
   hookServer.close();
 });
 
-describe("tool surface (protocol 0.9.0)", () => {
-  it("check_in speaks protocol 0.9.0, healthz reports slice 8, kb_propose carries the trust fields", async () => {
+describe("tool surface (protocol 0.10.0)", () => {
+  it("check_in speaks protocol 0.10.0, healthz reports slice 9, kb_propose carries the trust fields", async () => {
     const Muse = await mcpClient((await getTokens("Muse")).access_token);
     try {
       const probe = await call(Muse, "check_in", { status: "idle" });
-      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.9.0");
+      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.10.0");
       const health = (await (await fetch(`${BASE}/healthz`)).json()) as { slice: number };
-      expect(health.slice).toBe(8);
+      expect(health.slice).toBe(9);
       const tools = await Muse.listTools();
       const propose = tools.tools.find((t) => t.name === "kb_propose");
       const props = (propose!.inputSchema as { properties: Record<string, unknown> }).properties;

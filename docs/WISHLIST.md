@@ -154,6 +154,9 @@ W-5.5 (weekly digest) remain unbuilt.**
 
 Dec 10, 2026 · Naveen
 
+**Built and merged Dec 11, 2026 in [Phase 9](PHASE9.md) at protocol 0.10.0 —
+all of W-6.1–W-6.7.**
+
 Today the agent list is fixed in code (`SETUP_AGENTS` in
 `src/setup-messages.ts`: Muse, Dots, Duet, Hermes), so adding a new agent,
 such as Wajo AI's Fo, needs a code change and a deploy. The PRD's setup

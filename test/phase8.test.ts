@@ -233,8 +233,8 @@ afterAll(async () => {
   wakeServer.close();
 });
 
-describe("tool surface (protocol 0.9.0)", () => {
-  it("check_in speaks 0.9.0 with delegated_results, healthz slice 8, new read tools + inputs", async () => {
+describe("tool surface (protocol 0.10.0)", () => {
+  it("check_in speaks 0.10.0 with delegated_results, healthz slice 9, new read tools + inputs", async () => {
     const muse = await mcpClient("Muse");
     try {
       const tools = await muse.listTools();
@@ -247,11 +247,11 @@ describe("tool surface (protocol 0.9.0)", () => {
       expect(createProps.force).toBeTruthy();
       expect(createProps.required_capability).toBeTruthy();
       const probe = await call(muse, "check_in", { status: "idle" });
-      expect(probe.structured!.protocol_version).toBe("0.9.0");
+      expect(probe.structured!.protocol_version).toBe("0.10.0");
       expect(probe.structured!.delegated_results).toEqual([]);
       const health = (await (await fetch(`${BASE}/healthz`)).json()) as { slice: number };
-      expect(health.slice).toBe(8);
-      // Setup messages carry the 0.9.0 rules and per-agent capability examples.
+      expect(health.slice).toBe(9);
+      // Setup messages carry the 0.10.0 rules and per-agent capability examples.
       expect(setupMessageFor("muse")).toContain("get_task");
       expect(setupMessageFor("muse")).toContain('"phone_calls"');
       expect(setupMessageFor("claude")).toContain('"gmail"');
@@ -615,7 +615,7 @@ describe("W-5.6 capability registry", () => {
       capabilities: [{ name: "local_exec" }, { name: "kb_curation" }],
     });
     expect(ci.status).toBe(200);
-    expect(ci.body.protocol_version).toBe("0.9.0");
+    expect(ci.body.protocol_version).toBe("0.10.0");
     expect(Array.isArray(ci.body.delegated_results)).toBe(true);
 
     const created = await rest("/api/tasks", {
@@ -710,7 +710,7 @@ describe("upgrade simulation: Phase 7 database → Phase 8", () => {
       // The upgraded database works through the Hub.
       const hub = new Hub(createDb(scratch), cfg, () => {});
       const ci = await hub.checkIn({ agentId: "muse", agentLabel: "Muse" }, { status: "idle" });
-      expect(ci.protocol_version).toBe("0.9.0");
+      expect(ci.protocol_version).toBe("0.10.0");
       expect(ci.delegated_results).toEqual([]);
       const status = await hub.getTaskFor({ agentId: "muse", agentLabel: "Muse" }, "tsk_open");
       expect(status.status).toBe("open");

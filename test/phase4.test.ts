@@ -242,7 +242,7 @@ afterAll(async () => {
 });
 
 describe("boss tool surface", () => {
-  it("exposes boss_status (read) and boss_claim (write) at protocol 0.9.0, and check_in carries the boss field", async () => {
+  it("exposes boss_status (read) and boss_claim (write) at protocol 0.10.0, and check_in carries the boss field", async () => {
     const muse = await mcpClient((await getTokens("Muse")).access_token);
     try {
       const tools = await muse.listTools();
@@ -251,7 +251,7 @@ describe("boss tool surface", () => {
       expect(byName.get("boss_claim")!.annotations?.readOnlyHint).toBe(false);
 
       const probe = await call(muse, "check_in", { status: "idle" });
-      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.9.0");
+      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.10.0");
       const boss = (probe.structured as { boss: Record<string, unknown> }).boss;
       expect(boss.holder_agent_id).toBeNull();
       expect(boss.you_are_boss).toBe(false);

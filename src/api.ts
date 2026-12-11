@@ -5,11 +5,12 @@ import { Hub, HubError } from "./hub.js";
 import type { AgentIdentity } from "./store.js";
 
 /**
- * REST API for Hermes (PRD Phase 1; Phase 2 adds /api/ask; Phase 3 adds the
- * /api/kb* knowledge-base routes; Phase 4 adds read-only /api/boss). Bearer
- * auth with the single HERMES_TOKEN; every request acts as the fixed agent
- * identity "hermes". Semantics mirror the MCP tools exactly because both
- * call the same Hub.
+ * REST API for local agents (PRD Phase 1; Phase 2 adds /api/ask; Phase 3
+ * adds the /api/kb* knowledge-base routes; Phase 4 adds read-only
+ * /api/boss). Bearer auth: the legacy HERMES_TOKEN acts as "hermes", and
+ * since Phase 9 (W-6.3) any registry agent's bearer token acts as that
+ * agent, subject to its tool permissions. Semantics mirror the MCP
+ * tools exactly because both call the same Hub.
  *
  * Deployment note: these routes are tailnet-only. deploy/funnel.sh does NOT
  * mount /api, so the public Funnel surface stays MCP + OAuth + discovery.
@@ -57,6 +58,9 @@ const HTTP_STATUS: Record<HubError["code"], number> = {
   capability_invalid: 400,
   no_capable_agent: 409,
   capability_mismatch: 409,
+  agent_registry_invalid: 400,
+  agent_retired: 403,
+  tool_not_permitted: 403,
 };
 
 function sendHubError(reply: FastifyReply, err: unknown) {
@@ -67,22 +71,52 @@ function sendHubError(reply: FastifyReply, err: unknown) {
 }
 
 export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
-  async function requireHermes(req: FastifyRequest, reply: FastifyReply): Promise<boolean> {
-    if (!cfg.hermesToken) {
-      await reply.status(503).send({ error: "rest_api_disabled", message: "HERMES_TOKEN is not configured" });
-      return false;
-    }
+  /**
+   * Bearer identity for one route (W-6.3): the legacy HERMES_TOKEN acts
+   * as hermes; a registry bearer token acts as its agent. The route's
+   * tool name is checked against the agent's tool permissions (and
+   * retired agents are refused) before the handler runs. Returns null
+   * after answering 401/403/503.
+   */
+  async function requireAgent(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    tool: string,
+  ): Promise<AgentIdentity | null> {
     const header = req.headers.authorization;
     const token = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
-    if (!token || !safeEqual(token, cfg.hermesToken)) {
+    if (!token) {
       await reply.status(401).send({ error: "unauthorized" });
-      return false;
+      return null;
     }
-    return true;
+    let agent: AgentIdentity | null = null;
+    if (cfg.hermesToken && safeEqual(token, cfg.hermesToken)) {
+      agent = HERMES;
+    } else {
+      agent = await hub.agentForBearerToken(token);
+    }
+    if (!agent) {
+      if (!cfg.hermesToken) {
+        await reply
+          .status(503)
+          .send({ error: "rest_api_disabled", message: "HERMES_TOKEN is not configured and the token matches no registry agent" });
+      } else {
+        await reply.status(401).send({ error: "unauthorized" });
+      }
+      return null;
+    }
+    try {
+      await hub.assertToolAllowed(agent.agentId, tool);
+    } catch (err) {
+      await sendHubError(reply, err);
+      return null;
+    }
+    return agent;
   }
 
   app.post("/api/check-in", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "check_in");
+    if (!agent) return reply;
     const b = (req.body ?? {}) as {
       status?: string;
       usage?: unknown;
@@ -92,24 +126,26 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       capabilities?: unknown;
     };
     try {
-      return reply.send(await hub.checkIn(HERMES, b));
+      return reply.send(await hub.checkIn(agent, b));
     } catch (err) {
       return sendHubError(reply, err);
     }
   });
 
   app.get("/api/tasks", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
-    return reply.send({ tasks: await hub.listTasksFor(HERMES) });
+    const agent = await requireAgent(req, reply, "check_in");
+    if (!agent) return reply;
+    return reply.send({ tasks: await hub.listTasksFor(agent) });
   });
 
   // Delegation feedback (Phase 8, W-5.1): status reads for tasks Hermes
   // created or is assigned to; same visibility rule as the MCP tools.
   app.get("/api/tasks/delegated", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "list_delegated_tasks");
+    if (!agent) return reply;
     const q = req.query as { status?: string; limit?: string };
     try {
-      const tasks = await hub.listDelegatedTasks(HERMES, {
+      const tasks = await hub.listDelegatedTasks(agent, {
         status: q.status,
         limit: q.limit ? Number(q.limit) : undefined,
       });
@@ -120,17 +156,19 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
   });
 
   app.get("/api/tasks/:id", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "get_task");
+    if (!agent) return reply;
     const { id } = req.params as { id: string };
     try {
-      return reply.send(await hub.getTaskFor(HERMES, id));
+      return reply.send(await hub.getTaskFor(agent, id));
     } catch (err) {
       return sendHubError(reply, err);
     }
   });
 
   app.post("/api/tasks", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "create_task");
+    if (!agent) return reply;
     const b = (req.body ?? {}) as {
       title?: string;
       instructions?: string;
@@ -146,7 +184,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       return reply.status(400).send({ error: "invalid_request", message: "title and instructions are required" });
     }
     try {
-      const task = await hub.createTask(HERMES, {
+      const task = await hub.createTask(agent, {
         title: b.title,
         instructions: b.instructions,
         assigneeAgentId: b.assignee_agent_id,
@@ -166,12 +204,14 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
   // Boss lease status (Phase 4): read-only over REST — no REST claim; the
   // lease is claimed over MCP, where every boss-capable agent lives.
   app.get("/api/boss", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
-    return reply.send(await hub.bossStatus(HERMES));
+    const agent = await requireAgent(req, reply, "boss_status");
+    if (!agent) return reply;
+    return reply.send(await hub.bossStatus(agent));
   });
 
   app.post("/api/ask", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "ask_owner");
+    if (!agent) return reply;
     const b = (req.body ?? {}) as {
       kind?: string;
       prompt?: string;
@@ -188,7 +228,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
         .send({ error: "invalid_request", message: "kind ('question' | 'approval') and prompt are required" });
     }
     try {
-      const approval = await hub.askOwner(HERMES, {
+      const approval = await hub.askOwner(agent, {
         kind: b.kind,
         prompt: b.prompt,
         context: b.context,
@@ -205,10 +245,11 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
   });
 
   app.post("/api/tasks/:id/claim", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "claim_task");
+    if (!agent) return reply;
     const { id } = req.params as { id: string };
     try {
-      return reply.send(await hub.claimTask(HERMES, id));
+      return reply.send(await hub.claimTask(agent, id));
     } catch (err) {
       return sendHubError(reply, err);
     }
@@ -216,11 +257,12 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
 
   // Replay (Phase 5): clone a finished task as a new open task.
   app.post("/api/tasks/:id/replay", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "replay_task");
+    if (!agent) return reply;
     const { id } = req.params as { id: string };
     const b = (req.body ?? {}) as { assignee_agent_id?: string };
     try {
-      return reply.status(201).send(await hub.replayTask(HERMES, id, { assigneeAgentId: b.assignee_agent_id }));
+      return reply.status(201).send(await hub.replayTask(agent, id, { assigneeAgentId: b.assignee_agent_id }));
     } catch (err) {
       return sendHubError(reply, err);
     }
@@ -228,26 +270,30 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
 
   // Track-record stats for routing (Phase 5, wishlist #1).
   app.get("/api/agents", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "list_agents");
+    if (!agent) return reply;
     return reply.send({ agents: await hub.listAgentsWithStats() });
   });
 
   // Budget caps (Phase 5): read-only over REST; the owner sets caps on /owner/.
   app.get("/api/budget", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
-    const state = await hub.budgetState(HERMES.agentId);
-    return reply.send({ agent_id: HERMES.agentId, budget: state, caps: await hub.listAgentCaps() });
+    const agent = await requireAgent(req, reply, "check_in");
+    if (!agent) return reply;
+    const state = await hub.budgetState(agent.agentId);
+    const caps = await hub.listAgentCaps();
+    return reply.send({ agent_id: agent.agentId, budget: state, caps: agent.agentId === "hermes" ? caps : caps.filter((c) => c.agent_id === agent.agentId) });
   });
 
   app.post("/api/tasks/:id/result", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "post_result");
+    if (!agent) return reply;
     const { id } = req.params as { id: string };
     const b = (req.body ?? {}) as { summary?: string };
     if (!b.summary) {
       return reply.status(400).send({ error: "invalid_request", message: "summary is required" });
     }
     try {
-      return reply.send(await hub.postResult(HERMES, id, b.summary));
+      return reply.send(await hub.postResult(agent, id, b.summary));
     } catch (err) {
       return sendHubError(reply, err);
     }
@@ -258,24 +304,26 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
   // MCP tools enforce the same curator rule by grant identity.
 
   app.get("/api/kb", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "kb_read");
+    if (!agent) return reply;
     const q = req.query as { path?: string };
     try {
-      return reply.send(await hub.kbRead(HERMES, { path: q.path }));
+      return reply.send(await hub.kbRead(agent, { path: q.path }));
     } catch (err) {
       return sendHubError(reply, err);
     }
   });
 
   app.get("/api/kb/search", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "kb_search");
+    if (!agent) return reply;
     const q = req.query as { q?: string; limit?: string };
     if (!q.q) {
       return reply.status(400).send({ error: "invalid_request", message: "q is required" });
     }
     const limit = q.limit ? Number(q.limit) : undefined;
     try {
-      return reply.send({ results: await hub.kbSearch(HERMES, { query: q.q, limit }) });
+      return reply.send({ results: await hub.kbSearch(agent, { query: q.q, limit }) });
     } catch (err) {
       return sendHubError(reply, err);
     }
@@ -283,14 +331,16 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
 
   // KB hygiene report (Phase 5): stale + conflicting, read-only.
   app.get("/api/kb/hygiene", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "kb_hygiene");
+    if (!agent) return reply;
     const q = req.query as { stale_days?: string };
     const staleDays = q.stale_days ? Number(q.stale_days) : undefined;
     return reply.send(await hub.kbHygiene({ staleDays }));
   });
 
   app.post("/api/kb/propose", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "kb_propose");
+    if (!agent) return reply;
     const b = (req.body ?? {}) as {
       kind?: string;
       path?: string;
@@ -309,7 +359,7 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
       });
     }
     try {
-      const proposal = await hub.kbPropose(HERMES, {
+      const proposal = await hub.kbPropose(agent, {
         kind: b.kind,
         path: b.path,
         title: b.title,
@@ -327,21 +377,23 @@ export function registerApi(app: FastifyInstance, cfg: RelayConfig, hub: Hub) {
   });
 
   app.post("/api/kb/proposals/:id/apply", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "kb_apply");
+    if (!agent) return reply;
     const { id } = req.params as { id: string };
     try {
-      return reply.send(await hub.kbApply(HERMES, id));
+      return reply.send(await hub.kbApply(agent, id));
     } catch (err) {
       return sendHubError(reply, err);
     }
   });
 
   app.post("/api/kb/proposals/:id/reject", async (req, reply) => {
-    if (!(await requireHermes(req, reply))) return reply;
+    const agent = await requireAgent(req, reply, "kb_reject");
+    if (!agent) return reply;
     const { id } = req.params as { id: string };
     const b = (req.body ?? {}) as { note?: string };
     try {
-      return reply.send(await hub.kbReject(HERMES, id, b.note));
+      return reply.send(await hub.kbReject(agent, id, b.note));
     } catch (err) {
       return sendHubError(reply, err);
     }

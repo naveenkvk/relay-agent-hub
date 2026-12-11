@@ -3,10 +3,11 @@ import { and, asc, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { RelayConfig, WakeMode } from "./config.js";
 import type { RelayDb } from "./db/index.js";
 import * as s from "./db/schema.js";
-import { newId, type AgentIdentity } from "./store.js";
+import { newId, newSecret, type AgentIdentity } from "./store.js";
+import { AGENT_ROLES, ALL_TOOLS, presetFor, type AgentPreset } from "./agent-presets.js";
 import { scanFields, secretKindLabel } from "./secrets.js";
 
-export const PROTOCOL_VERSION = "0.9.0";
+export const PROTOCOL_VERSION = "0.10.0";
 
 /** KB paths are namespace/name: lowercase segments, at least one slash. */
 const KB_PATH_RE = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-_.]*)+$/;
@@ -255,6 +256,11 @@ export type RosterEntry = {
   /** Declared external capabilities (Phase 8, W-5.6); [] when never declared. */
   capabilities: Capability[];
   capabilities_updated_at: string | null;
+  /** Agent registry (Phase 9, W-6.1): preset type + role; null pre-registry. */
+  agent_type: string | null;
+  role: string | null;
+  /** Registry lifecycle (W-6.7): pending | active | retired. */
+  registry_status: string;
 }
 
 /**
@@ -367,6 +373,37 @@ export type AgentTrustView = {
   label: string;
   trust_tier: number;
   compartments: string[];
+}
+
+/**
+ * One agent-registry entry (Phase 9, W-6.1), as the owner onboarding
+ * page renders it. `compartments` and `trust_tier` are the effective
+ * values (registry assignment, else settings/default resolution);
+ * `tool_permissions` is null when unrestricted (pre-registry behavior).
+ * The bearer token itself is never in this view — only whether one is set.
+ */
+export type RegistryAgentView = {
+  agent_id: string;
+  label: string;
+  agent_type: string | null;
+  role: string | null;
+  trust_tier: number;
+  compartments: string[];
+  tool_permissions: string[] | null;
+  transport: string | null;
+  auth_method: string | null;
+  wake_mode: WakeMode;
+  expected_cadence_minutes: number | null;
+  /** pending | active | retired (W-6.2/W-6.6/W-6.7). */
+  registry_status: string;
+  /** A bearer token is set for this agent (value never shown again). */
+  has_bearer_token: boolean;
+  first_checkin_at: string | null;
+  last_check_in_at: string | null;
+  setup_protocol_version: string | null;
+  setup_permissions: { accepted: string[]; declined: string[] } | null;
+  retired_at: string | null;
+  created_at: string;
 }
 
 /** The W-1.9 dashboard data: what each agent can see, and what each doc has been exposed to. */
@@ -558,7 +595,10 @@ export class HubError extends Error {
       | "task_invalid_request"
       | "capability_invalid"
       | "no_capable_agent"
-      | "capability_mismatch",
+      | "capability_mismatch"
+      | "agent_registry_invalid"
+      | "agent_retired"
+      | "tool_not_permitted",
     message: string,
     /** Structured context for the caller (e.g. the duplicate task, W-5.4). */
     readonly detail?: Record<string, unknown>,
@@ -811,6 +851,9 @@ export class Hub {
         usage_resets_at: row.lastUsageResetsAt?.toISOString() ?? null,
         capabilities: row.capabilities ?? [],
         capabilities_updated_at: row.capabilitiesUpdatedAt?.toISOString() ?? null,
+        agent_type: row.agentType,
+        role: row.role,
+        registry_status: row.registryStatus,
       };
     });
   }
@@ -1365,7 +1408,7 @@ export class Hub {
       exported_at: new Date().toISOString(),
       protocol_version: PROTOCOL_VERSION,
       excluded:
-        "Credentials are never exported: OAuth clients/codes/tokens, push subscription keys, wake secrets, " +
+        "Credentials are never exported: OAuth clients/codes/tokens, agent bearer tokens, push subscription keys, wake secrets, " +
         "and all environment secrets are omitted. Wake webhook URLs are included; their signing secrets are not.",
       agents: agents.map((a) => ({
         id: a.id,
@@ -1381,6 +1424,15 @@ export class Hub {
         setup_permissions: a.setupPermissions,
         capabilities: a.capabilities ?? [],
         capabilities_updated_at: iso(a.capabilitiesUpdatedAt),
+        agent_type: a.agentType,
+        role: a.role,
+        compartments: a.compartments,
+        tool_permissions: a.toolPermissions,
+        transport: a.transport,
+        auth_method: a.authMethod,
+        registry_status: a.registryStatus,
+        first_checkin_at: iso(a.firstCheckinAt),
+        retired_at: iso(a.retiredAt),
         last_usage_remaining_pct: a.lastUsageRemainingPct,
         last_usage_resets_at: iso(a.lastUsageResetsAt),
         created_at: iso(a.createdAt),
@@ -1534,16 +1586,44 @@ export class Hub {
     await this.releaseExpiredLeases();
     await this.syncHandoffApprovals();
     const at = new Date();
+    const [registryRow] = await this.db.select().from(s.agents).where(eq(s.agents.id, agent.agentId));
+    if (registryRow?.registryStatus === "retired") {
+      throw new HubError("agent_retired", `agent '${agent.agentId}' has been retired by the owner`);
+    }
     const wakeSeed = this.wakeSeedFor(agent.agentId);
+    // Registry rows keep the owner-set label (W-6.1); legacy rows keep
+    // following the label the agent presents, as before Phase 9.
+    const insertAgent = this.db.insert(s.agents).values({
+      id: agent.agentId,
+      label: agent.agentLabel,
+      wakeMode: wakeSeed.wakeMode,
+      expectedCadenceMinutes: wakeSeed.expectedCadenceMinutes,
+    });
+    if (registryRow?.agentType) {
+      await insertAgent.onConflictDoNothing();
+    } else {
+      await insertAgent.onConflictDoUpdate({ target: s.agents.id, set: { label: agent.agentLabel } });
+    }
+    // First check-in (W-6.6): stamp it, and flip a pending registry
+    // entry to active — onboarding is complete when the agent shows up.
     await this.db
-      .insert(s.agents)
-      .values({
-        id: agent.agentId,
-        label: agent.agentLabel,
-        wakeMode: wakeSeed.wakeMode,
-        expectedCadenceMinutes: wakeSeed.expectedCadenceMinutes,
+      .update(s.agents)
+      .set({
+        firstCheckinAt: registryRow?.firstCheckinAt ?? at,
+        ...(registryRow?.registryStatus === "pending" ? { registryStatus: "active" } : {}),
       })
-      .onConflictDoUpdate({ target: s.agents.id, set: { label: agent.agentLabel } });
+      .where(eq(s.agents.id, agent.agentId));
+    if (registryRow?.registryStatus === "pending") {
+      await this.audit(agent.agentId, "agent.onboarded", agent.agentId, {
+        agent_type: registryRow.agentType,
+        setup_protocol_version:
+          args.setup && typeof args.setup.protocol_version === "string" ? args.setup.protocol_version : null,
+      });
+      this.hooks.onOwnerAlert?.(
+        "Relay: new agent checked in",
+        `${registryRow.label} (${agent.agentId}) completed onboarding with its first check-in.`,
+      );
+    }
     // Rows created before Phase 4 (or at OAuth consent) have no wake seed
     // yet; fill it in on first check-in without overwriting a stored value.
     await this.db
@@ -1780,6 +1860,7 @@ export class Hub {
     for (const candidate of ranked) {
       if (candidate.agent_id === agent.agentId) continue;
       if (candidate.paused) continue;
+      if (candidate.registry_status === "retired") continue;
       if (!candidate.capabilities.some((c) => c.name === capability)) continue;
       if ((await this.budgetState(candidate.agent_id))?.capped) continue;
       return candidate.agent_id;
@@ -1873,6 +1954,13 @@ export class Hub {
     // Budget caps (Phase 5) and the kill switch (Phase 7, W-4.1): no
     // new assignments to a capped or owner-paused agent.
     if (assigneeAgentId) {
+      const [assigneeRow] = await this.db.select().from(s.agents).where(eq(s.agents.id, assigneeAgentId));
+      if (assigneeRow?.registryStatus === "retired") {
+        throw new HubError(
+          "agent_retired",
+          `agent '${assigneeAgentId}' has been retired by the owner and cannot take new work`,
+        );
+      }
       await this.assertNotOwnerPaused(assigneeAgentId);
       await this.assertNotCapped(assigneeAgentId);
     }
@@ -2248,11 +2336,17 @@ export class Hub {
   }
 
   /**
-   * Compartments an agent may read (W-1.5): the owner's assignment when
-   * one exists, else the default — the local curator sees both
-   * compartments, every other agent is personal-only.
+   * Compartments an agent may read (W-1.5): the registry assignment
+   * (Phase 9, W-6.1) when one exists, else the owner's trust-settings
+   * assignment, else the default — the local curator sees both
+   * compartments, every other agent is personal-only. Migration 0008
+   * leaves registry compartments NULL for the original four, so their
+   * resolution is unchanged until the owner edits them.
    */
   async agentCompartments(agentId: string, settings?: TrustSettings): Promise<string[]> {
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, agentId));
+    const registered = cleanCompartments(row?.compartments ?? []);
+    if (registered.length > 0) return registered;
     const st = settings ?? (await this.getTrustSettings());
     const assigned = st.agent_compartments[agentId];
     if (assigned && assigned.length > 0) return assigned;
@@ -2279,16 +2373,28 @@ export class Hub {
   }
 
   /** Owner-only: set one agent's compartment assignment (W-1.5). An empty
-   *  list clears the assignment, restoring the default. */
+   *  list clears the assignment, restoring the default. Phase 9: the
+   *  assignment lives on the registry row (W-6.1); any stale
+   *  trust-settings entry for the agent is cleared so the two never
+   *  disagree. */
   async setAgentCompartments(agentId: string, compartments: string[]): Promise<AgentTrustView> {
     const id = agentId.trim();
     if (!id) throw new HubError("trust_invalid", "agent_id is required to set compartments");
     const cleaned = cleanCompartments(compartments);
+    await this.db
+      .insert(s.agents)
+      .values({ id, label: id, compartments: cleaned.length > 0 ? cleaned : null })
+      .onConflictDoUpdate({
+        target: s.agents.id,
+        set: { compartments: cleaned.length > 0 ? cleaned : null },
+      });
     const settings = await this.getTrustSettings();
-    const map = { ...settings.agent_compartments };
-    if (cleaned.length > 0) map[id] = cleaned;
-    else delete map[id];
-    await this.setTrustSettings({ agent_compartments: map });
+    if (settings.agent_compartments[id]) {
+      const map = { ...settings.agent_compartments };
+      delete map[id];
+      await this.setTrustSettings({ agent_compartments: map });
+    }
+    await this.audit("owner", "agent.compartments_set", id, { compartments: cleaned });
     const [view] = (await this.listAgentTrust()).filter((v) => v.agent_id === id);
     return view;
   }
@@ -2346,6 +2452,362 @@ export class Hub {
     if (!viewer.compartments.includes(doc.compartment)) return false;
     if (doc.allowedAgents.includes(viewer.agentId)) return true;
     return viewer.tier <= doc.sensitivityTier;
+  }
+
+  // --- Agent registry + onboarding (Phase 9, W-6) ---
+  //
+  // The agents table is the registry (W-6.1): type, role, tier,
+  // compartments, tool permissions, transport and auth method per agent,
+  // seeded with the original four by migration 0008. The owner adds
+  // agents from preset tiles (W-6.2/W-6.3, src/agent-presets.ts), the
+  // consent screen lists registry agents (W-6.5), first check-in flips
+  // pending → active (W-6.6), and retire revokes grants and returns
+  // unclaimed work (W-6.7). Owner-only surface: no agent-facing tool can
+  // create, edit or retire a registry entry.
+
+  private registryView(row: AgentRow, tier: number, compartments: string[]): RegistryAgentView {
+    const info = this.wakeInfoFor(row);
+    return {
+      agent_id: row.id,
+      label: row.label,
+      agent_type: row.agentType,
+      role: row.role,
+      trust_tier: tier,
+      compartments,
+      tool_permissions: row.toolPermissions,
+      transport: row.transport,
+      auth_method: row.authMethod,
+      wake_mode: info.wakeMode,
+      expected_cadence_minutes: info.expectedCadenceMinutes,
+      registry_status: row.registryStatus,
+      has_bearer_token: Boolean(row.tokenHash),
+      first_checkin_at: row.firstCheckinAt?.toISOString() ?? null,
+      last_check_in_at: row.lastCheckinAt?.toISOString() ?? null,
+      setup_protocol_version: row.setupProtocolVersion,
+      setup_permissions: row.setupPermissions,
+      retired_at: row.retiredAt?.toISOString() ?? null,
+      created_at: row.createdAt.toISOString(),
+    };
+  }
+
+  /** Every registry entry, oldest first, with effective tier/compartments. */
+  async listRegistryAgents(): Promise<RegistryAgentView[]> {
+    const rows = await this.db.select().from(s.agents).orderBy(asc(s.agents.createdAt), asc(s.agents.id));
+    const settings = await this.getTrustSettings();
+    const out: RegistryAgentView[] = [];
+    for (const row of rows) {
+      out.push(
+        this.registryView(
+          row,
+          row.trustTier ?? AGENT_TIER_DEFAULTS[row.id] ?? DEFAULT_TRUST_TIER,
+          await this.agentCompartments(row.id, settings),
+        ),
+      );
+    }
+    return out;
+  }
+
+  /** One registry entry, or null when the id is unknown. */
+  async getRegistryAgent(agentId: string): Promise<RegistryAgentView | null> {
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, agentId));
+    if (!row) return null;
+    return this.registryView(row, await this.agentTrustTier(agentId), await this.agentCompartments(agentId));
+  }
+
+  /** Validate + normalize owner-supplied registry fields (shared by create/edit). */
+  private cleanRegistryFields(args: {
+    label?: string;
+    role?: string;
+    trustTier?: number;
+    compartments?: string[];
+    toolPermissions?: string[] | null;
+    transport?: string;
+    authMethod?: string;
+    wakeMode?: string;
+    expectedCadenceMinutes?: number | null;
+  }): {
+    label?: string;
+    role?: string;
+    trustTier?: number;
+    compartments?: string[];
+    toolPermissions?: string[] | null;
+    transport?: string;
+    authMethod?: string;
+    wakeMode?: WakeMode;
+    expectedCadenceMinutes?: number | null;
+  } {
+    const bad = (msg: string) => new HubError("agent_registry_invalid", msg);
+    const out: ReturnType<Hub["cleanRegistryFields"]> = {};
+    if (args.label !== undefined) {
+      const label = args.label.trim();
+      if (!label || label.length > 80) throw bad("label is required (max 80 characters)");
+      out.label = label;
+    }
+    if (args.role !== undefined) {
+      if (!(AGENT_ROLES as readonly string[]).includes(args.role)) {
+        throw bad(`role must be one of ${AGENT_ROLES.join(", ")}`);
+      }
+      out.role = args.role;
+    }
+    if (args.trustTier !== undefined) {
+      if (!isTrustTier(args.trustTier)) throw bad(`trust_tier must be one of ${TRUST_TIERS.join(", ")}`);
+      out.trustTier = args.trustTier;
+    }
+    if (args.compartments !== undefined) {
+      const cleaned = cleanCompartments(args.compartments);
+      if (cleaned.length === 0) throw bad("at least one compartment is required (personal, work)");
+      out.compartments = cleaned;
+    }
+    if (args.toolPermissions !== undefined) {
+      if (args.toolPermissions === null) {
+        out.toolPermissions = null;
+      } else {
+        const unknown = args.toolPermissions.filter((t) => !(ALL_TOOLS as readonly string[]).includes(t));
+        if (unknown.length > 0) throw bad(`unknown tool permission(s): ${unknown.join(", ")}`);
+        // check_in is always permitted: an agent must be able to learn
+        // its restrictions instead of failing silently.
+        out.toolPermissions = [...new Set(["check_in", ...args.toolPermissions])];
+      }
+    }
+    if (args.transport !== undefined) {
+      if (args.transport !== "mcp" && args.transport !== "rest") throw bad("transport must be mcp or rest");
+      out.transport = args.transport;
+    }
+    if (args.authMethod !== undefined) {
+      if (args.authMethod !== "oauth" && args.authMethod !== "bearer") {
+        throw bad("auth_method must be oauth or bearer");
+      }
+      out.authMethod = args.authMethod;
+    }
+    if (args.wakeMode !== undefined) {
+      if (!["scheduled", "background", "local", "none"].includes(args.wakeMode)) {
+        throw bad("wake_mode must be scheduled, background, local or none");
+      }
+      out.wakeMode = args.wakeMode as WakeMode;
+    }
+    if (args.expectedCadenceMinutes !== undefined) {
+      const n = args.expectedCadenceMinutes;
+      if (n !== null && (!Number.isInteger(n) || n < 1 || n > 10_080)) {
+        throw bad("expected_cadence_minutes must be blank or 1..10080");
+      }
+      out.expectedCadenceMinutes = n;
+    }
+    return out;
+  }
+
+  /**
+   * Owner-only: create a registry entry from a preset tile (W-6.2),
+   * with any field overridden (W-6.3). The agent starts `pending`
+   * until its first check-in (W-6.6). For bearer agents a token is
+   * generated and returned exactly once — only its SHA-256 hash is
+   * stored. Refuses ids that already exist (edit those instead), so
+   * onboarding can never silently take over an incumbent identity.
+   */
+  async createRegistryAgent(args: {
+    presetType: string;
+    agentId: string;
+    label?: string;
+    role?: string;
+    trustTier?: number;
+    compartments?: string[];
+    toolPermissions?: string[] | null;
+    transport?: string;
+    authMethod?: string;
+    wakeMode?: string;
+    expectedCadenceMinutes?: number | null;
+  }): Promise<{ agent: RegistryAgentView; bearerToken: string | null }> {
+    const preset: AgentPreset | undefined = presetFor(args.presetType);
+    if (!preset) throw new HubError("agent_registry_invalid", `unknown agent preset: ${args.presetType}`);
+    const id = args.agentId.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(id)) {
+      throw new HubError(
+        "agent_registry_invalid",
+        "agent_id must be lowercase letters, digits and hyphens (max 64 characters)",
+      );
+    }
+    if (id === "owner") throw new HubError("agent_registry_invalid", "agent_id 'owner' is reserved");
+    const [existing] = await this.db.select().from(s.agents).where(eq(s.agents.id, id));
+    if (existing) {
+      throw new HubError(
+        "agent_registry_invalid",
+        `agent '${id}' already exists in the registry — edit it instead of re-adding`,
+      );
+    }
+    const fields = this.cleanRegistryFields({
+      label: args.label ?? preset.defaultLabel ?? id,
+      role: args.role ?? preset.role,
+      trustTier: args.trustTier ?? preset.trustTier,
+      compartments: args.compartments ?? preset.compartments,
+      toolPermissions: args.toolPermissions !== undefined ? args.toolPermissions : preset.toolPermissions,
+      transport: args.transport ?? preset.transport,
+      authMethod: args.authMethod ?? preset.authMethod,
+      wakeMode: args.wakeMode ?? preset.wakeMode,
+      expectedCadenceMinutes:
+        args.expectedCadenceMinutes !== undefined ? args.expectedCadenceMinutes : preset.expectedCadenceMinutes,
+    });
+    const bearerToken = fields.authMethod === "bearer" ? newSecret() : null;
+    await this.db.insert(s.agents).values({
+      id,
+      label: fields.label!,
+      agentType: preset.type,
+      role: fields.role!,
+      trustTier: fields.trustTier!,
+      compartments: fields.compartments!,
+      toolPermissions: fields.toolPermissions ?? null,
+      transport: fields.transport!,
+      authMethod: fields.authMethod!,
+      wakeMode: fields.wakeMode!,
+      expectedCadenceMinutes: fields.expectedCadenceMinutes ?? null,
+      registryStatus: "pending",
+      tokenHash: bearerToken ? createHash("sha256").update(bearerToken).digest("hex") : null,
+    });
+    await this.audit("owner", "agent.registered", id, {
+      preset: preset.type,
+      role: fields.role,
+      trust_tier: fields.trustTier,
+      compartments: fields.compartments,
+      transport: fields.transport,
+      auth_method: fields.authMethod,
+    });
+    const agent = await this.getRegistryAgent(id);
+    return { agent: agent!, bearerToken };
+  }
+
+  /**
+   * Owner-only: edit a registry entry (W-6.7) — label, role, tier,
+   * compartments, tool permissions, transport/auth, cadence. Only the
+   * fields passed change. Retired agents stay retired (un-retire is a
+   * deliberate separate action, not a side effect of an edit).
+   */
+  async updateRegistryAgent(
+    agentId: string,
+    patch: Parameters<Hub["cleanRegistryFields"]>[0],
+  ): Promise<RegistryAgentView> {
+    const id = agentId.trim();
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, id));
+    if (!row) throw new HubError("agent_registry_invalid", `unknown agent: ${id}`);
+    const fields = this.cleanRegistryFields(patch);
+    const set: Partial<AgentRow> = {};
+    if (fields.label !== undefined) set.label = fields.label;
+    if (fields.role !== undefined) set.role = fields.role;
+    if (fields.trustTier !== undefined) set.trustTier = fields.trustTier;
+    if (fields.compartments !== undefined) set.compartments = fields.compartments;
+    if (fields.toolPermissions !== undefined) set.toolPermissions = fields.toolPermissions;
+    if (fields.transport !== undefined) set.transport = fields.transport;
+    if (fields.authMethod !== undefined) set.authMethod = fields.authMethod;
+    if (fields.wakeMode !== undefined) set.wakeMode = fields.wakeMode;
+    if (fields.expectedCadenceMinutes !== undefined) set.expectedCadenceMinutes = fields.expectedCadenceMinutes;
+    if (Object.keys(set).length > 0) {
+      await this.db.update(s.agents).set(set).where(eq(s.agents.id, id));
+      await this.audit("owner", "agent.registry_updated", id, { fields: Object.keys(set) });
+    }
+    return (await this.getRegistryAgent(id))!;
+  }
+
+  /**
+   * Owner-only: rotate a bearer agent's token (AG-6). The new token is
+   * returned exactly once; the old one stops working immediately.
+   */
+  async rotateAgentToken(agentId: string): Promise<string> {
+    const id = agentId.trim();
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, id));
+    if (!row) throw new HubError("agent_registry_invalid", `unknown agent: ${id}`);
+    const token = newSecret();
+    await this.db
+      .update(s.agents)
+      .set({ tokenHash: createHash("sha256").update(token).digest("hex"), authMethod: "bearer" })
+      .where(eq(s.agents.id, id));
+    await this.audit("owner", "agent.token_rotated", id, {});
+    return token;
+  }
+
+  /**
+   * Owner-only: retire an agent (W-6.7, revoke half of AG-5). Revokes
+   * every OAuth token issued to it, clears its bearer token and wake
+   * subscription, releases its task leases and unassigns its open
+   * tasks so work returns to the pool, and marks it retired — further
+   * check-ins and tool calls are refused with agent_retired. History
+   * (tasks, results, approvals, audit) is kept.
+   */
+  async retireRegistryAgent(agentId: string): Promise<RegistryAgentView> {
+    const id = agentId.trim();
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, id));
+    if (!row) throw new HubError("agent_registry_invalid", `unknown agent: ${id}`);
+    const now = new Date();
+    await this.db.transaction(async (tx) => {
+      await tx.update(s.oauthTokens).set({ revoked: true }).where(eq(s.oauthTokens.agentId, id));
+      await tx.delete(s.oauthCodes).where(eq(s.oauthCodes.agentId, id));
+      // Claimed work returns to the pool; open assignments are cleared.
+      await tx
+        .update(s.tasks)
+        .set({ status: "open", leaseOwnerAgentId: null, leaseExpiresAt: null, claimedAt: null, assigneeAgentId: null, updatedAt: now })
+        .where(and(eq(s.tasks.status, "claimed"), eq(s.tasks.leaseOwnerAgentId, id)));
+      await tx
+        .update(s.tasks)
+        .set({ assigneeAgentId: null, updatedAt: now })
+        .where(and(eq(s.tasks.status, "open"), eq(s.tasks.assigneeAgentId, id)));
+      await tx
+        .update(s.agents)
+        .set({
+          registryStatus: "retired",
+          retiredAt: now,
+          tokenHash: null,
+          wakeWebhookUrl: null,
+          wakeSecret: null,
+        })
+        .where(eq(s.agents.id, id));
+    });
+    await this.audit("owner", "agent.retired", id, {});
+    this.postWebhook({ event: "agent.retired", agent_id: id, at: now.toISOString() });
+    return (await this.getRegistryAgent(id))!;
+  }
+
+  /** Owner-only: bring a retired agent back as pending (it must check in again). */
+  async reactivateRegistryAgent(agentId: string): Promise<RegistryAgentView> {
+    const id = agentId.trim();
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, id));
+    if (!row) throw new HubError("agent_registry_invalid", `unknown agent: ${id}`);
+    await this.db
+      .update(s.agents)
+      .set({ registryStatus: row.firstCheckinAt ? "active" : "pending", retiredAt: null })
+      .where(eq(s.agents.id, id));
+    await this.audit("owner", "agent.reactivated", id, {});
+    return (await this.getRegistryAgent(id))!;
+  }
+
+  /**
+   * Resolve a bearer token to its registry agent (W-6.3, tailnet REST).
+   * Hash comparison only; retired agents never resolve. Returns null
+   * for unknown tokens — the caller answers 401 either way.
+   */
+  async agentForBearerToken(token: string): Promise<AgentIdentity | null> {
+    if (!token) return null;
+    const hash = createHash("sha256").update(token).digest("hex");
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.tokenHash, hash));
+    if (!row || row.registryStatus === "retired") return null;
+    return { agentId: row.id, agentLabel: row.label };
+  }
+
+  /**
+   * Tool-permission gate (W-6.3): retired agents are refused every
+   * tool; agents with an allow-list may call only listed tools
+   * (check_in always passes, so restrictions are learnable); agents
+   * with no list (pre-registry rows) are unrestricted, as before.
+   */
+  async assertToolAllowed(agentId: string, tool: string): Promise<void> {
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, agentId));
+    if (!row) return; // unknown id: legacy behavior, tier resolution fails closed elsewhere
+    if (row.registryStatus === "retired") {
+      throw new HubError("agent_retired", `agent '${agentId}' has been retired by the owner`);
+    }
+    if (tool === "check_in") return;
+    if (row.toolPermissions && !row.toolPermissions.includes(tool)) {
+      throw new HubError(
+        "tool_not_permitted",
+        `agent '${agentId}' is not permitted to call ${tool} — the owner controls tool permissions in the agent registry`,
+        { tool, permitted_tools: row.toolPermissions },
+      );
+    }
   }
 
   // --- Wishlist tranche (Phase 5) ---
