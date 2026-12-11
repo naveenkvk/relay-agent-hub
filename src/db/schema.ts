@@ -20,6 +20,10 @@ import { bigint, boolean, check, customType, doublePrecision, integer, jsonb, pg
  * last-reported usage on agents, and review / hand-off-approval linkage
  * on tasks. Phase 8 (W-5) adds delegation feedback on tasks: when a task
  * was claimed, and when its result was delivered back to its creator.
+ * Phase 9 (W-6) turns the agents table into the agent registry: type,
+ * role, compartments, tool permissions, transport, auth method and
+ * lifecycle status per agent, seeded with the original four, so adding
+ * an agent is an owner task in the UI instead of a code change.
  */
 
 export const agents = pgTable("agents", {
@@ -88,6 +92,49 @@ export const agents = pgTable("agents", {
     .notNull()
     .default([]),
   capabilitiesUpdatedAt: timestamp("capabilities_updated_at", { withTimezone: true }),
+  /**
+   * Agent registry (Phase 9, W-6.1): the onboarding preset this agent was
+   * created from (muse | dots | duet | grok | wajo | hermes | openclaw |
+   * custom). Null on rows that predate the registry and were never
+   * backfilled (unknown ids that checked in before Phase 9).
+   */
+  agentType: text("agent_type"),
+  /** Registry role (W-6.1): boss | backup_boss | async | curator | executor | observer. */
+  role: text("role"),
+  /**
+   * Registry compartment assignment (W-6.1). Null = no registry
+   * assignment; resolution then falls back to the trust-settings map and
+   * finally the per-agent default (W-1.5), exactly as before Phase 9.
+   */
+  compartments: text("compartments").array(),
+  /**
+   * Tool-permission allow-list (W-6.1/W-6.3): the MCP/REST tool names
+   * this agent may call. Null = unrestricted (the pre-Phase-9 behavior,
+   * kept for rows the registry never configured); a list is enforced on
+   * every tool call. check_in is always allowed so an agent can learn
+   * it is restricted instead of failing silently.
+   */
+  toolPermissions: jsonb("tool_permissions").$type<string[]>(),
+  /** Registry transport (W-6.1): mcp | rest. */
+  transport: text("transport"),
+  /** Registry auth method (W-6.1): oauth (connector + DCR) | bearer (tailnet token). */
+  authMethod: text("auth_method"),
+  /**
+   * Registry lifecycle (W-6.2/W-6.6/W-6.7): pending (created in the UI,
+   * never checked in), active, or retired (grants revoked, work refused).
+   * Pre-Phase-9 rows default to active.
+   */
+  registryStatus: text("registry_status").notNull().default("active"),
+  /**
+   * SHA-256 hex of this agent's bearer token (W-6.3, local agents over
+   * the tailnet REST API). The token itself is shown to the owner once
+   * at creation/rotation and never stored, logged, or exported.
+   */
+  tokenHash: text("token_hash"),
+  /** First check-in ever recorded for this agent (W-6.6 onboarding state). */
+  firstCheckinAt: timestamp("first_checkin_at", { withTimezone: true }),
+  /** When the owner retired this agent (W-6.7); null while not retired. */
+  retiredAt: timestamp("retired_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

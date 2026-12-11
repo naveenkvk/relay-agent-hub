@@ -150,6 +150,23 @@ const kbProposalViewSchema = {
 export function buildMcpServer(hub: Hub): McpServer {
   const server = new McpServer({ name: "relay", version: PROTOCOL_VERSION });
 
+  /**
+   * Phase 9 tool-permission gate (W-6.3): wrap registerTool so every
+   * call first checks the caller's registry allow-list (and retired
+   * status) before the handler runs. check_in always passes the gate
+   * so a restricted agent can learn its restrictions.
+   */
+  const registerToolRaw = server.registerTool.bind(server);
+  server.registerTool = ((name: string, config: never, handler: never) =>
+    registerToolRaw(name, config, (async (args: unknown, extra: unknown) => {
+      try {
+        await hub.assertToolAllowed(agentFrom(extra).agentId, name);
+      } catch (err) {
+        return toolError(err);
+      }
+      return (handler as (a: unknown, e: unknown) => unknown)(args, extra);
+    }) as never)) as typeof server.registerTool;
+
   server.registerTool(
     "check_in",
     {
@@ -169,7 +186,7 @@ export function buildMcpServer(hub: Hub): McpServer {
         kb_cursor: z.string().optional(),
         setup: z
           .object({
-            protocol_version: z.string().describe("The setup-message protocol version you have adopted, e.g. 0.9.0."),
+            protocol_version: z.string().describe("The setup-message protocol version you have adopted, e.g. 0.10.0."),
             permissions_accepted: z.array(z.string()).optional(),
             permissions_declined: z.array(z.string()).optional(),
           })

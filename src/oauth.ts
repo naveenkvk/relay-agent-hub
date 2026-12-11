@@ -184,22 +184,39 @@ export function registerOAuth(
     }
     const hidden = (name: string, value?: string) =>
       `<input type="hidden" name="${name}" value="${esc(value ?? "")}">`;
+    // W-6.5: the consent screen lists registry agents by name, so an
+    // agent added on the onboarding page can be approved here with no
+    // code change. Retired agents are not offered. The free-text field
+    // remains as the legacy path for unregistered ids.
+    const registry = (await hub.listRegistryAgents()).filter((a) => a.registry_status !== "retired");
+    const agentOptions = registry
+      .map(
+        (a) =>
+          `<option value="${esc(a.agent_id)}">${esc(a.label)} (${esc(a.agent_id)})${a.registry_status === "pending" ? " — awaiting first check-in" : ""}</option>`,
+      )
+      .join("");
     const html = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Relay — connect an agent</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<style>body{font-family:system-ui,sans-serif;max-width:30rem;margin:3rem auto;padding:0 1rem}label{display:block;margin:.9rem 0 .3rem}input{width:100%;padding:.5rem;font-size:1rem}button{margin-top:1.2rem;padding:.6rem 1.2rem;font-size:1rem}</style>
+<style>body{font-family:system-ui,sans-serif;max-width:30rem;margin:3rem auto;padding:0 1rem}label{display:block;margin:.9rem 0 .3rem}input,select{width:100%;padding:.5rem;font-size:1rem}button{margin-top:1.2rem;padding:.6rem 1.2rem;font-size:1rem}</style>
 </head><body>
 <h1>Connect to Relay</h1>
 <p><strong>${esc(client.client_name ?? client.client_id)}</strong> wants to connect to your Relay hub
 with scope <code>${esc(q.scope ?? RELAY_SCOPE)}</code>.</p>
-<p>Claude and Duet share one Claude account connector — pick which agent this
-connection acts as. The choice is bound to the tokens issued.</p>
+<p>Pick which registered agent this connection acts as — Claude and Duet
+share one Claude account connector, so the choice matters. It is bound
+to the tokens issued.</p>
 <form method="post" action="/authorize/consent">
 ${hidden("client_id", q.client_id)}${hidden("redirect_uri", q.redirect_uri)}${hidden("state", q.state)}
 ${hidden("scope", q.scope ?? RELAY_SCOPE)}${hidden("code_challenge", q.code_challenge)}
 ${hidden("resource", q.resource)}
-<label for="agent_label">Act as agent</label>
-<input id="agent_label" name="agent_label" required value="${esc(client.client_name ?? "")}" placeholder="e.g. claude, duet, dots, hermes">
+<label for="agent_id">Act as agent</label>
+<select id="agent_id" name="agent_id">
+${agentOptions}
+<option value="">Other (unregistered — type a name below)</option>
+</select>
+<label for="agent_label">Other agent name (only when "Other" is picked)</label>
+<input id="agent_label" name="agent_label" value="${esc(client.client_name ?? "")}" placeholder="e.g. claude, duet, dots, hermes">
 <label for="password">Owner password</label>
 <input id="password" name="password" type="password" required autocomplete="current-password">
 <button type="submit">Approve connection</button>
@@ -248,10 +265,34 @@ ${hidden("resource", q.resource)}
     if (!client || !b.redirect_uri || !client.redirect_uris.includes(b.redirect_uri) || !b.code_challenge) {
       return oauthError(reply, 400, "invalid_request", "consent parameters no longer valid — restart the connection");
     }
-    const label = (b.agent_label ?? "").trim() || client.client_name || "agent";
-    const agentId = slugify(label);
+    // W-6.5: a registry pick binds the grant to that exact identity and
+    // its owner-set label; retired agents cannot be approved. The
+    // free-text path keeps the pre-registry behavior.
+    let label: string;
+    let agentId: string;
+    if (b.agent_id) {
+      const registered = await hub.getRegistryAgent(b.agent_id);
+      if (!registered) {
+        return oauthError(reply, 400, "invalid_request", `unknown registry agent: ${b.agent_id}`);
+      }
+      if (registered.registry_status === "retired") {
+        return oauthError(reply, 403, "access_denied", `agent '${b.agent_id}' has been retired`);
+      }
+      agentId = registered.agent_id;
+      label = registered.label;
+    } else {
+      label = (b.agent_label ?? "").trim() || client.client_name || "agent";
+      agentId = slugify(label);
+      const registered = await hub.getRegistryAgent(agentId);
+      if (registered?.registry_status === "retired") {
+        return oauthError(reply, 403, "access_denied", `agent '${agentId}' has been retired`);
+      }
+      if (registered?.agent_type) label = registered.label;
+    }
     const code = newSecret(24);
-    await store.upsertAgent(agentId, label);
+    if (!(await hub.getRegistryAgent(agentId))?.agent_type) {
+      await store.upsertAgent(agentId, label);
+    }
     await store.putCode({
       code,
       clientId: client.client_id,

@@ -106,7 +106,7 @@ export async function buildApp(
   });
   registerOwnerPages(ownerApp, cfg, hub, push, store, authGuard);
 
-  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 8 }));
+  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 9 }));
   // The owner pages are NOT on this port (W-3.1) — /spike/status and
   // /owner/ live on the owner port. The paths below are informational.
   app.get("/", async () => ({ service: "relay", mcp: "/mcp", status: "/spike/status", owner: "/owner/" }));

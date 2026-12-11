@@ -4,8 +4,9 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { RelayConfig } from "./config.js";
 import type { RelayStore } from "./db/store.js";
 import { AuthGuard, clientIp, safeEqual } from "./auth-guard.js";
-import { Hub, PROTOCOL_VERSION, type AgentCapView, type AgentTrustView, type AgentWaitingView, type ApprovalRuleView, type ApprovalView, type ResultInboxEntry, type RosterEntry, type TrustDashboard, type TrustSettings, type W4Settings } from "./hub.js";
-import { SETUP_AGENTS, setupMessageFor } from "./setup-messages.js";
+import { Hub, PROTOCOL_VERSION, type AgentCapView, type RegistryAgentView, type AgentTrustView, type AgentWaitingView, type ApprovalRuleView, type ApprovalView, type ResultInboxEntry, type RosterEntry, type TrustDashboard, type TrustSettings, type W4Settings } from "./hub.js";
+import { SETUP_AGENTS, setupMessageFor, setupMessageForRegistry } from "./setup-messages.js";
+import { registerOwnerAgents } from "./owner-agents.js";
 import type { PushService } from "./push.js";
 
 /**
@@ -378,6 +379,7 @@ function w4Section(
   roster: RosterEntry[],
   waiting: AgentWaitingView[],
   settings: W4Settings,
+  registry: RegistryAgentView[] = [],
 ): string {
   const waitingById = new Map(waiting.map((w) => [w.agent_id, w]));
   const rows = roster
@@ -416,12 +418,28 @@ function w4Section(
 </form></td></tr>`;
     })
     .join("");
-  const setupBlocks = SETUP_AGENTS.map(
-    (a, i) => `<details><summary>${esc(a.heading)} — setup message (protocol ${PROTOCOL_VERSION})</summary>
-<textarea id="setup-${i}" rows="14" readonly style="width:100%">${esc(setupMessageFor(a.id))}</textarea>
+  // W-6.4: setup blocks for every registry agent — incumbents keep
+  // their tailored texts, onboarded agents get the generated message.
+  const setupEntries =
+    registry.length > 0
+      ? registry
+          .filter((a) => a.registry_status !== "retired")
+          .map((a) => ({
+            heading: `${a.label} (${a.agent_id})`,
+            id: a.agent_id,
+            text: ["muse", "chatgpt", "claude", "hermes"].includes(a.agent_id)
+              ? setupMessageFor(a.agent_id)
+              : setupMessageForRegistry(a),
+          }))
+      : SETUP_AGENTS.map((a) => ({ heading: a.heading, id: a.id, text: setupMessageFor(a.id) }));
+  const setupBlocks = setupEntries
+    .map(
+      (a, i) => `<details><summary>${esc(a.heading)} — setup message (protocol ${PROTOCOL_VERSION})</summary>
+<textarea id="setup-${i}" rows="14" readonly style="width:100%">${esc(a.text)}</textarea>
 <p><button type="button" onclick="copyText('setup-${i}', this)">Copy setup message</button>
 <a href="/owner/setup?agent=${esc(a.id)}">Plain text</a></p></details>`,
-  ).join("");
+    )
+    .join("");
   const handoffAgentRows = Object.entries(settings.handoff_by_agent)
     .map(([k, v]) => `${k}: ${v}`)
     .join(", ");
@@ -434,6 +452,7 @@ function w4Section(
 <input type="hidden" name="paused" value="${settings.pause_all ? "0" : "1"}">
 <button type="submit" class="${settings.pause_all ? "approve" : "deny"}">${settings.pause_all ? "Resume all agents" : "Pause ALL agents"}</button>
 </form>
+<a href="/owner/agents"><button type="button">Agents (add / edit / retire)</button></a>
 <a href="/owner/results"><button type="button">Results inbox</button></a>
 <a href="/owner/export.json"><button type="button">Download owner export (JSON)</button></a></p>
 <table><tr><th>Agent</th><th>State</th><th>Kill switch</th></tr>${rows || '<tr><td colspan="3">no agents yet</td></tr>'}</table>
@@ -532,7 +551,7 @@ function renderPage(
     threshold: 20,
   },
   trust: { agents: AgentTrustView[]; settings: TrustSettings; dashboard: TrustDashboard } | null = null,
-  w4: { roster: RosterEntry[]; waiting: AgentWaitingView[]; settings: W4Settings } | null = null,
+  w4: { roster: RosterEntry[]; waiting: AgentWaitingView[]; settings: W4Settings; registry?: RegistryAgentView[] } | null = null,
 ): string {
   // W-3.3: while the global login lockout is active, failed logins answer
   // 429; the owner clears it from here (a correct password still signs in).
@@ -624,7 +643,7 @@ ${SHARED_CSS}
 ${lockoutBanner}
 <p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a></p>
 ${pushSection}
-${w4 ? w4Section(w4.roster, w4.waiting, w4.settings) : ""}
+${w4 ? w4Section(w4.roster, w4.waiting, w4.settings, w4.registry ?? []) : ""}
 ${phase5Section(rules, caps)}
 ${trust ? trustSection(trust.agents, trust.settings) + trustDashboardSection(trust.dashboard) : ""}
 <h2>Waiting on you</h2>
@@ -731,6 +750,7 @@ export function registerOwnerPages(
     await ownerAuthGuard(cfg, hub, authGuard, req, reply);
   });
   registerOwner(app, cfg, hub, push, authGuard);
+  registerOwnerAgents(app, cfg, hub);
   registerStatusPage(app, hub, store);
 }
 
@@ -760,6 +780,7 @@ export function registerOwner(
         roster: await hub.agentRoster(),
         waiting: await hub.agentWaitingCounts(),
         settings: await hub.getW4Settings(),
+        registry: await hub.listRegistryAgents(),
       };
       return reply.type("text/html").send(
         renderPage(pending, decided, push.enabled, Boolean(push.publicKey), rules, caps, {
@@ -961,7 +982,13 @@ export function registerOwner(
     // Setup-message generator (W-4.5): plain-text canonical setup text.
     scope.get("/owner/setup", async (req, reply) => {
       const q = req.query as { agent?: string };
-      return reply.type("text/plain; charset=utf-8").send(setupMessageFor(q.agent ?? "muse"));
+      const id = q.agent ?? "muse";
+      const registered = await hub.getRegistryAgent(id);
+      const text =
+        registered && !["muse", "chatgpt", "claude", "hermes"].includes(id)
+          ? setupMessageForRegistry(registered)
+          : setupMessageFor(id);
+      return reply.type("text/plain; charset=utf-8").send(text);
     });
 
     scope.get("/owner/manifest.webmanifest", async (_req, reply) => {
