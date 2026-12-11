@@ -20,6 +20,7 @@ Relay is a self-hosted hub that lets one orchestrator agent hand work to other a
 | [Phase 6](docs/PHASE6.md) | W-1 trust tiers & compartments: per-agent trust tiers, per-fact sensitivity/allowed-agents/compartment, one visibility predicate behind every KB read (MCP + REST), routing-hint stubs, `kb_refs` task context, combination guard, exposure flag + W-1.9 dashboard; upgrade steps, 0.7.0 setup messages | You are upgrading to Phase 6 |
 | [Phase 7](docs/PHASE7.md) | W-4 owner control, wake-ups and results: owner kill switch, wake-ups + Tell it now, secret scanner, Results inbox with second-agent review, setup acknowledgement tracking + generator, usage display + low-usage alert, hand-off approval mode, one-click owner export; Hermes deploy steps, 0.8.0 setup messages | You are upgrading to Phase 7 |
 | [Phase 8](docs/PHASE8.md) | W-5 delegation feedback + capability registry: task status reads (`get_task`, `list_delegated_tasks`), results back to the sender (`delegated_results`, `result_ready` wake), duplicate guard on `create_task`, capability declaration + routing by `required_capability`; Hermes deploy steps, 0.9.0 setup messages | You are upgrading to Phase 8 |
+| [Owner UI](docs/OWNER-UI.md) | Relevance-first owner pages: needs-your-attention first, agents/tasks/results next, settings/trust/audit collapsed at the bottom; UI-only, protocol unchanged | You are changing the owner pages |
 
 ## At a glance
 
