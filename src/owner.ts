@@ -4,7 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { RelayConfig } from "./config.js";
 import type { RelayStore } from "./db/store.js";
 import { AuthGuard, clientIp, safeEqual } from "./auth-guard.js";
-import { Hub, PROTOCOL_VERSION, type AgentCapView, type RegistryAgentView, type AgentTrustView, type AgentWaitingView, type ApprovalRuleView, type ApprovalView, type ResultInboxEntry, type RosterEntry, type TrustDashboard, type TrustSettings, type W4Settings } from "./hub.js";
+import { Hub, PROTOCOL_VERSION, type AgentCapView, type RegistryAgentView, type AgentTrustView, type AgentWaitingView, type ApprovalRuleView, type ApprovalView, type KbProposalView, type ResultInboxEntry, type RosterEntry, type TrustDashboard, type TrustSettings, type W4Settings } from "./hub.js";
 import { SETUP_AGENTS, setupMessageFor, setupMessageForRegistry } from "./setup-messages.js";
 import { registerOwnerAgents } from "./owner-agents.js";
 import type { PushService } from "./push.js";
@@ -104,6 +104,14 @@ function sessionSetCookieHeader(cfg: RelayConfig, nowUnix: number): string {
 export function hasValidOwnerSession(cfg: RelayConfig, req: FastifyRequest): boolean {
   const cookies = parseCookies(req.headers.cookie);
   return verifyOwnerSessionToken(cfg, cookies[OWNER_SESSION_COOKIE], Math.floor(Date.now() / 1000));
+}
+
+/** A supplied owner password is valid; also used to keep valid sign-ins out of attempt buckets. */
+export function hasValidOwnerBasicAuth(cfg: RelayConfig, req: FastifyRequest): boolean {
+  const header = req.headers.authorization;
+  if (!header?.startsWith("Basic ")) return false;
+  const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
+  return safeEqual(decoded.slice(decoded.indexOf(":") + 1), cfg.ownerPassword);
 }
 
 // --- Icons: a white "R" on dark slate, drawn as a tiny PNG at runtime. ---
@@ -375,16 +383,24 @@ function copyText(id, btn) {
 }
 </script>`;
 
-function w4Section(
+/**
+ * Agent status + kill switch (Phase 7, W-4) — relevance-first layout:
+ * one card per agent (freshness dot, flags, capabilities, pause/resume,
+ * "Tell it now"), with the pause-all switch and the results/export
+ * links. The W-4 settings form and setup messages live further down the
+ * page in w4SettingsSection, collapsed — they are reference material,
+ * not something the owner acts on at a glance.
+ */
+function agentControlSection(
   roster: RosterEntry[],
   waiting: AgentWaitingView[],
   settings: W4Settings,
-  registry: RegistryAgentView[] = [],
 ): string {
   const waitingById = new Map(waiting.map((w) => [w.agent_id, w]));
-  const rows = roster
+  const cards = roster
     .map((r, i) => {
       const w = waitingById.get(r.agent_id) ?? { agent_id: r.agent_id, label: r.label, open_tasks: 0, pending_answers: 0 };
+      const dot = agentDot(r.last_check_in_at, r.stale);
       const flags = [
         r.paused ? '<span class="badge risk">paused</span>' : "",
         r.pause_violation_at
@@ -406,18 +422,34 @@ function w4Section(
       const declined = r.setup_permissions?.declined?.length
         ? `<br><span class="meta">declined permissions: ${esc(r.setup_permissions.declined.join(", "))}</span>`
         : "";
-      return `<tr><td><strong>${esc(r.label)}</strong><br><span class="meta">${esc(r.agent_id)}</span></td>
-<td>${flags}${declined}<br><span class="meta">${w.open_tasks} open task(s), ${w.pending_answers} answer(s) waiting</span>
-<details><summary>Tell it now (copy-ready check-in message)</summary>
-<textarea id="tell-${i}" rows="4" readonly style="width:100%">${esc(tellItNowMessage(r.label, w))}</textarea>
-<p><button type="button" onclick="copyText('tell-${i}', this)">Copy message</button></p></details></td>
-<td><form method="post" action="/owner/pause">
+      return `<div class="agent-card"><span class="dot ${dot.cls}"></span><strong>${esc(r.label)}</strong> <span class="meta">(${esc(r.agent_id)})</span><br>
+${esc(dot.word)} · last check-in ${r.last_check_in_at ? timeTag(r.last_check_in_at) : "never"}<br>
+${flags}${declined}<br><span class="meta">${w.open_tasks} open task(s), ${w.pending_answers} answer(s) waiting</span>
+<form method="post" action="/owner/pause" style="display:inline">
 <input type="hidden" name="agent_id" value="${esc(r.agent_id)}">
 <input type="hidden" name="paused" value="${r.paused ? "0" : "1"}">
 <button type="submit" class="${r.paused ? "approve" : "deny"}">${r.paused ? "Resume" : "Pause"}</button>
-</form></td></tr>`;
+</form>
+<details><summary>Tell it now (copy-ready check-in message)</summary>
+<textarea id="tell-${i}" rows="4" readonly style="width:100%">${esc(tellItNowMessage(r.label, w))}</textarea>
+<p><button type="button" onclick="copyText('tell-${i}', this)">Copy message</button></p></details></div>`;
     })
     .join("");
+  return `<h2>Agents</h2>
+<p class="meta">Pause stops an agent taking new work — check-ins show it paused, claims and new assignments are refused, and Relay flags an agent that keeps claiming or completing work while paused. Pause-all is the kill switch for every agent at once${settings.pause_all ? " — <strong>it is ON now</strong>" : ""}.</p>
+<p><form method="post" action="/owner/pause-all" style="display:inline">
+<input type="hidden" name="paused" value="${settings.pause_all ? "0" : "1"}">
+<button type="submit" class="${settings.pause_all ? "approve" : "deny"}">${settings.pause_all ? "Resume all agents" : "Pause ALL agents"}</button>
+</form>
+<a href="/owner/agents"><button type="button">Agents (add / edit / retire)</button></a>
+<a href="/owner/results"><button type="button">Results inbox</button></a>
+<a href="/owner/export.json"><button type="button">Download owner export (JSON)</button></a></p>
+<div>${cards || "no agents yet"}</div>
+${COPY_SCRIPT}`;
+}
+
+/** W-4 settings + setup messages — collapsed reference material. */
+function w4SettingsSection(settings: W4Settings, registry: RegistryAgentView[] = []): string {
   // W-6.4: setup blocks for every registry agent — incumbents keep
   // their tailored texts, onboarded agents get the generated message.
   const setupEntries =
@@ -446,17 +478,7 @@ function w4Section(
   const handoffGoalRows = Object.entries(settings.handoff_by_goal)
     .map(([k, v]) => `${k}: ${v}`)
     .join(", ");
-  return `<h2>Agent control (Phase 7, W-4)</h2>
-<p class="meta">Pause stops an agent taking new work — check-ins show it paused, claims and new assignments are refused, and Relay flags an agent that keeps claiming or completing work while paused. Pause-all is the kill switch for every agent at once${settings.pause_all ? " — <strong>it is ON now</strong>" : ""}.</p>
-<p><form method="post" action="/owner/pause-all" style="display:inline">
-<input type="hidden" name="paused" value="${settings.pause_all ? "0" : "1"}">
-<button type="submit" class="${settings.pause_all ? "approve" : "deny"}">${settings.pause_all ? "Resume all agents" : "Pause ALL agents"}</button>
-</form>
-<a href="/owner/agents"><button type="button">Agents (add / edit / retire)</button></a>
-<a href="/owner/results"><button type="button">Results inbox</button></a>
-<a href="/owner/export.json"><button type="button">Download owner export (JSON)</button></a></p>
-<table><tr><th>Agent</th><th>State</th><th>Kill switch</th></tr>${rows || '<tr><td colspan="3">no agents yet</td></tr>'}</table>
-<section class="card"><form method="post" action="/owner/w4/settings">
+  return `<section class="card"><form method="post" action="/owner/w4/settings">
 <label>Low-usage alert threshold (% remaining)<br><input type="text" name="low_usage_threshold_pct" inputmode="numeric" value="${settings.low_usage_threshold_pct}"></label>
 <label>Hand-off approval — default mode
 <select name="handoff_default">
@@ -482,9 +504,86 @@ function w4Section(
 </select></label>
 <p><button type="submit">Save W-4 settings</button></p></form></section>
 <h3>Setup messages (protocol ${PROTOCOL_VERSION})</h3>
-<p class="meta">Generated from the same canonical template the docs embed — copy one and paste it to that agent. Its next check-in acknowledgement shows above.</p>
-${setupBlocks}
-${COPY_SCRIPT}`;
+<p class="meta">Generated from the same canonical template the docs embed — copy one and paste it to that agent. Its next check-in acknowledgement shows on the agent card above.</p>
+${setupBlocks}`;
+}
+
+// --- Relevance-first page furniture ---
+//
+// Both owner pages lead with what needs the owner: pending approvals and
+// questions, the pause-all kill switch while it is on, pause violations,
+// capped agents, and KB proposals gated on owner approval. Status and
+// reference material (settings, trust, audit) sit below, collapsed.
+
+/** Attention count for the summary strip: things only the owner can clear. */
+function attentionCount(
+  pending: ApprovalView[],
+  kbProposals: KbProposalView[],
+): number {
+  return pending.length + kbProposals.filter((p) => p.requires_owner_approval).length;
+}
+
+function summaryStrip(
+  waiting: number,
+  roster: RosterEntry[],
+  extra: { num: string; label: string }[] = [],
+): string {
+  const agentsOnline = roster.filter((r) => agentDot(r.last_check_in_at, r.stale).cls === "green").length;
+  const paused = roster.filter((r) => r.paused).length;
+  return (
+    `<div class="summary-strip">` +
+    `<div class="stat${waiting > 0 ? " attention" : ""}"><span class="num">${waiting}</span>waiting on you</div>` +
+    `<div class="stat"><span class="num">${agentsOnline} / ${roster.length}</span>agents online</div>` +
+    (paused > 0 ? `<div class="stat attention"><span class="num">${paused}</span>agents paused</div>` : "") +
+    extra.map((s) => `<div class="stat"><span class="num">${s.num}</span>${esc(s.label)}</div>`).join("") +
+    `</div>`
+  );
+}
+
+/** Banners for state the owner should notice before anything else. */
+function attentionBanners(
+  roster: RosterEntry[],
+  settings: W4Settings | null,
+  caps: AgentCapView[],
+): string {
+  const banners: string[] = [];
+  if (settings?.pause_all) {
+    banners.push(
+      `<div class="banner danger"><strong>All agents are paused</strong> (pause-all kill switch is on). No agent can take new work until you resume them.
+<form method="post" action="/owner/pause-all" style="display:inline">
+<input type="hidden" name="paused" value="0">
+<button type="submit" class="approve">Resume all agents</button>
+</form></div>`,
+    );
+  }
+  for (const r of roster) {
+    if (r.pause_violation_at) {
+      banners.push(
+        `<div class="banner"><strong>${esc(r.label)}</strong> tried to claim or complete work while paused (${timeTag(r.pause_violation_at)}). It stays paused until you resume it below.</div>`,
+      );
+    }
+  }
+  for (const c of caps) {
+    if (c.capped) {
+      banners.push(
+        `<div class="banner"><strong>${esc(c.agent_id)}</strong> has hit its daily budget cap and is capped until ${esc(c.resets_at)}.</div>`,
+      );
+    }
+  }
+  return banners.join("");
+}
+
+/** KB proposals gated on the owner, as attention items. */
+function ownerKbAttention(kbProposals: KbProposalView[]): string {
+  const gated = kbProposals.filter((p) => p.requires_owner_approval);
+  if (gated.length === 0) return "";
+  const rows = gated
+    .map(
+      (p) =>
+        `<li><strong>${esc(p.path)}</strong> (${esc(p.kind)}, proposed by ${esc(p.agent_id)} ${timeTag(p.created_at)}) — needs your approval before it can be applied. <a href="/spike/status#kb-proposals">See it on the status page</a></li>`,
+    )
+    .join("");
+  return `<section class="card"><h3>Knowledge-base changes waiting on you (${gated.length})</h3><ul>${rows}</ul></section>`;
 }
 
 function renderResultsPage(entries: ResultInboxEntry[], roster: RosterEntry[], msg: string | null): string {
@@ -552,6 +651,7 @@ function renderPage(
   },
   trust: { agents: AgentTrustView[]; settings: TrustSettings; dashboard: TrustDashboard } | null = null,
   w4: { roster: RosterEntry[]; waiting: AgentWaitingView[]; settings: W4Settings; registry?: RegistryAgentView[] } | null = null,
+  kbProposals: KbProposalView[] = [],
 ): string {
   // W-3.3: while the global login lockout is active, failed logins answer
   // 429; the owner clears it from here (a correct password still signs in).
@@ -640,16 +740,33 @@ table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding
 ${SHARED_CSS}
 </style></head><body>
 <h1>Relay — approvals (${pending.length} pending)</h1>
+${summaryStrip(attentionCount(pending, kbProposals), w4?.roster ?? [])}
+<p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a> · <a href="/owner/results">Results inbox</a></p>
+<h2>Needs your attention</h2>
 ${lockoutBanner}
-<p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a></p>
-${pushSection}
-${w4 ? w4Section(w4.roster, w4.waiting, w4.settings, w4.registry ?? []) : ""}
-${phase5Section(rules, caps)}
-${trust ? trustSection(trust.agents, trust.settings) + trustDashboardSection(trust.dashboard) : ""}
-<h2>Waiting on you</h2>
-${pending.map(pendingCard).join("") || "<p>Nothing pending. 🎉</p>"}
+${w4 ? attentionBanners(w4.roster, w4.settings, caps) : ""}
+${pending.map(pendingCard).join("")}
+${ownerKbAttention(kbProposals)}
+${pending.length === 0 && attentionCount(pending, kbProposals) === 0 ? "<p>Nothing pending. 🎉</p>" : ""}
+${w4 ? agentControlSection(w4.roster, w4.waiting, w4.settings) : ""}
 <h2>Decided</h2>
-<table><tr><th>Agent</th><th>Kind</th><th>Prompt</th><th>Outcome</th><th>At (UTC)</th></tr>${decided.map(decidedRow).join("") || '<tr><td colspan="5">nothing yet</td></tr>'}</table>
+<div class="table-wrap"><table><tr><th>Agent</th><th>Kind</th><th>Prompt</th><th>Outcome</th><th>At (UTC)</th></tr>${decided.map(decidedRow).join("") || '<tr><td colspan="5">nothing yet</td></tr>'}</table></div>
+<h2>Settings &amp; reference</h2>
+<details class="section"><summary>Notifications</summary>
+${pushSection}
+</details>
+<details class="section"><summary>Approval rules &amp; budget caps</summary>
+${phase5Section(rules, caps)}
+</details>
+${w4 ? `<details class="section"><summary>Agent settings &amp; setup messages</summary>
+${w4SettingsSection(w4.settings, w4.registry ?? [])}
+</details>` : ""}
+${trust ? `<details class="section"><summary>Trust tiers &amp; compartments</summary>
+${trustSection(trust.agents, trust.settings)}
+</details>
+<details class="section"><summary>What each agent can see</summary>
+${trustDashboardSection(trust.dashboard)}
+</details>` : ""}
 <script>
 if ("serviceWorker" in navigator) { navigator.serviceWorker.register("/owner/sw.js", { scope: "/owner/" }).catch(() => {}); }
 </script>
@@ -662,11 +779,10 @@ ${TIME_AND_REFRESH_SCRIPT}
 //
 // Runs before every route on the owner port: refuse Funnel traffic,
 // require the owner's Tailscale login when configured, then session-cookie
-// or Basic auth with a constant-time password compare. Every failed try
-// is counted toward the global lockout and logged to the audit timeline;
-// while the lockout is active, failures answer 429. A correct password
-// still signs in while locked, so the owner can always reach the Unlock
-// button on /owner/.
+// or Basic auth with a constant-time password compare. Only supplied wrong
+// Basic passwords count toward the global lockout and failed-login audit;
+// requests without credentials still answer 401 but are not password tries.
+// A correct password still signs in while locked to reach the Unlock button.
 
 async function ownerAuthGuard(
   cfg: RelayConfig,
@@ -696,23 +812,23 @@ async function ownerAuthGuard(
   const nowUnix = Math.floor(Date.now() / 1000);
   const cookies = parseCookies(req.headers.cookie);
   const viaCookie = verifyOwnerSessionToken(cfg, cookies[OWNER_SESSION_COOKIE], nowUnix);
-  let viaBasic = false;
-  const header = req.headers.authorization;
-  if (header?.startsWith("Basic ")) {
-    const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
-    viaBasic = safeEqual(decoded.slice(decoded.indexOf(":") + 1), cfg.ownerPassword);
-  }
+  const viaBasic = hasValidOwnerBasicAuth(cfg, req);
   if (!viaCookie && !viaBasic) {
-    const tripped = authGuard.recordFailure();
-    await hub.logAuthEvent("auth.failed_login", "owner", {
-      ip: clientIp(req),
-      path: req.url,
-      locked: authGuard.isLocked(),
-    });
-    if (tripped) {
-      await hub.logAuthEvent("auth.lockout_activated", "owner", {
-        failures_in_window: authGuard.failuresInWindow(),
+    // Browser/PWA background fetches carry no Basic password. They must stay
+    // protected, but must not inflate the password-attempt counter or audit.
+    const passwordAttempt = req.headers.authorization?.startsWith("Basic ") ?? false;
+    if (passwordAttempt) {
+      const tripped = authGuard.recordFailure();
+      await hub.logAuthEvent("auth.failed_login", "owner", {
+        ip: clientIp(req),
+        path: req.url,
+        locked: authGuard.isLocked(),
       });
+      if (tripped) {
+        await hub.logAuthEvent("auth.lockout_activated", "owner", {
+          failures_in_window: authGuard.failuresInWindow(),
+        });
+      }
     }
     if (authGuard.isLocked()) {
       await reply
@@ -782,12 +898,13 @@ export function registerOwner(
         settings: await hub.getW4Settings(),
         registry: await hub.listRegistryAgents(),
       };
+      const kbProposals = await hub.listPendingKbProposals();
       return reply.type("text/html").send(
         renderPage(pending, decided, push.enabled, Boolean(push.publicKey), rules, caps, {
           locked: authGuard.isLocked(),
           failures: authGuard.failuresInWindow(),
           threshold: cfg.rateLimitLockoutThreshold ?? 20,
-        }, { agents: trustAgents, settings: trustSettings, dashboard: trustDashboard }, w4),
+        }, { agents: trustAgents, settings: trustSettings, dashboard: trustDashboard }, w4, kbProposals),
       );
     });
 
@@ -1128,20 +1245,16 @@ function registerStatusPage(app: FastifyInstance, hub: Hub, store: RelayStore) {
         );
       })
       .join("");
-    // W-2.5: summary strip counts.
-    const agentsOnline = roster.filter((r) => agentDot(r.last_check_in_at, r.stale).cls === "green").length;
+    // W-2.5: summary strip counts, attention first.
     const tasksRunning = data.tasks.filter((t) => t.status === "claimed").length;
-    const waitingOnOwner = approvals.pending.length + kbProposals.length;
     const bossLabel = boss.holder_agent_id
       ? (roster.find((r) => r.agent_id === boss.holder_agent_id)?.label ?? boss.holder_agent_id)
       : null;
-    const summaryStrip =
-      `<div class="summary-strip">` +
-      `<div class="stat"><span class="num">${agentsOnline} / ${roster.length}</span>agents online</div>` +
-      `<div class="stat"><span class="num">${tasksRunning}</span>tasks running</div>` +
-      `<div class="stat"><span class="num">${waitingOnOwner}</span>waiting on you</div>` +
-      `<div class="stat"><span class="num">${bossLabel ? esc(bossLabel) : "—"}</span>boss lease holder</div>` +
-      `</div>`;
+    const w4Settings = await hub.getW4Settings();
+    const strip = summaryStrip(attentionCount(approvals.pending, kbProposals), roster, [
+      { num: String(tasksRunning), label: "tasks running" },
+      { num: bossLabel ? esc(bossLabel) : "—", label: "boss lease holder" },
+    ]);
     // W-2.7: goal view — tasks grouped under their goal, delegation
     // chains nested by parent, so a chain reads as one story.
     type TaskRowT = (typeof data.tasks)[number];
@@ -1198,39 +1311,50 @@ function registerStatusPage(app: FastifyInstance, hub: Hub, store: RelayStore) {
       .map((c) => `<tr><td>${esc(c.client_name ?? "")}</td><td>${esc(c.client_id)}</td></tr>`)
       .join("");
     const html = `<!doctype html>
-<html><head><meta charset="utf-8"><title>Relay — status</title>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay — status</title>
 <style>body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}table{border-collapse:collapse;width:100%;margin-bottom:2rem}td,th{border:1px solid #ccc;padding:.4rem .6rem;text-align:left}.meta{color:#64748b;font-size:.85rem}
 ${SHARED_CSS}
 </style>
 </head><body>
-<h1>Relay — status (Phase 7)</h1>
-${summaryStrip}
-${filterChips}
-<h2>Audit timeline (Phase 5)</h2>
-<table><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr>${auditRows || '<tr><td colspan="5">none yet</td></tr>'}</table>
-<h2>Approval rules &amp; budget caps (Phase 5)</h2>
-<p>Approval rules: ${rules.length ? esc(rules.map((r) => `#${r.id} ${r.agent_id}/${r.category}${r.enabled ? "" : " (disabled)"}`).join(", ")) : "none"}<br>
-Budget caps: ${caps.length ? esc(caps.map((c) => `${c.agent_id}: tasks ${c.daily_task_cap ?? "∞"}/day, usage ${c.daily_usage_cap ?? "∞"}/day${c.capped ? " — CAPPED" : ""}`).join(", ")) : "none"}<br>
-Set them on the <a href="/owner/">owner page</a>.</p>
+<h1>Relay — status</h1>
+${strip}
+<p><a href="/owner/">Owner approvals</a> · <a href="/owner/results">Results inbox</a></p>
+<h2>Needs your attention</h2>
+${approvals.pending.length > 0 ? `<div class="banner"><strong>⏳ ${approvals.pending.length} approval${approvals.pending.length === 1 ? "" : "s"} waiting on you.</strong> <a href="/owner/">Decide on the owner approvals page →</a></div>` : ""}
+${attentionBanners(roster, w4Settings, caps)}
+<h3>Pending approvals (${approvals.pending.length})</h3>
+<div class="table-wrap"><table><tr><th>ID</th><th>Agent</th><th>Kind</th><th>Prompt</th><th>Asked</th></tr>${approvalRows || '<tr><td colspan="5">none pending</td></tr>'}</table></div>
+<p>Decide on the <a href="/owner/">owner approvals page</a>.</p>
+${ownerKbAttention(kbProposals)}
+${approvals.pending.length === 0 && attentionCount(approvals.pending, kbProposals) === 0 ? "<p>Nothing waiting on you. 🎉</p>" : ""}
+<h2>Agent roster (wake registry)</h2>
+<div>${rosterRows || "none yet"}</div>
 <h2>Boss lease</h2>
 <p>Holder: <strong>${bossLabel ? esc(bossLabel) : "none (free or expired)"}</strong>${boss.lease_expires_at ? ` — lease expires ${timeTag(boss.lease_expires_at)}` : ""}</p>
 <p>Goal brief: ${boss.goal_brief ? esc(boss.goal_brief) : "<em>none stored</em>"}</p>
-<h2>Agent roster (wake registry)</h2>
-<div>${rosterRows || "none yet"}</div>
-<h2>Pending approvals (${approvals.pending.length})</h2>
-<table><tr><th>ID</th><th>Agent</th><th>Kind</th><th>Prompt</th><th>Asked</th></tr>${approvalRows || '<tr><td colspan="5">none pending</td></tr>'}</table>
-<p>Decide on the <a href="/owner/">owner approvals page</a>.</p>
-<h2>Pending KB proposals (${kbProposals.length})</h2>
-<table><tr><th>ID</th><th>Path</th><th>Kind</th><th>Proposer</th><th>Needs owner approval</th><th>Proposed</th></tr>${kbProposalRows || '<tr><td colspan="6">none pending</td></tr>'}</table>
-<h2>Agents that have checked in</h2>
-<table><tr><th>Label</th><th>Agent ID</th><th>Last status</th><th>Last check-in</th></tr>${agentRows || '<tr><td colspan="4">none yet</td></tr>'}</table>
 <h2>Tasks by goal</h2>
+${filterChips}
 ${goalView || "<p>none yet</p>"}
 <h2>Results posted</h2>
 <p>Finished work with second-agent reviews lives in the <a href="/owner/results">Results inbox</a>; agent control, setup messages and the owner export are on the <a href="/owner/">owner page</a>.</p>
-<table><tr><th>Agent</th><th>Task</th><th>Summary</th><th>At</th></tr>${resultRows || '<tr><td colspan="4">none yet</td></tr>'}</table>
-<h2>Registered OAuth clients</h2>
-<table><tr><th>Client name</th><th>Client ID</th></tr>${clientRows || '<tr><td colspan="2">none yet</td></tr>'}</table>
+<div class="table-wrap"><table><tr><th>Agent</th><th>Task</th><th>Summary</th><th>At</th></tr>${resultRows || '<tr><td colspan="4">none yet</td></tr>'}</table></div>
+<h2 id="kb-proposals">Pending KB proposals (${kbProposals.length})</h2>
+<div class="table-wrap"><table><tr><th>ID</th><th>Path</th><th>Kind</th><th>Proposer</th><th>Needs owner approval</th><th>Proposed</th></tr>${kbProposalRows || '<tr><td colspan="6">none pending</td></tr>'}</table></div>
+<h2>Agents that have checked in</h2>
+<div class="table-wrap"><table><tr><th>Label</th><th>Agent ID</th><th>Last status</th><th>Last check-in</th></tr>${agentRows || '<tr><td colspan="4">none yet</td></tr>'}</table></div>
+<details class="section"><summary>Approval rules &amp; budget caps</summary>
+<p>Approval rules: ${rules.length ? esc(rules.map((r) => `#${r.id} ${r.agent_id}/${r.category}${r.enabled ? "" : " (disabled)"}`).join(", ")) : "none"}<br>
+Budget caps: ${caps.length ? esc(caps.map((c) => `${c.agent_id}: tasks ${c.daily_task_cap ?? "∞"}/day, usage ${c.daily_usage_cap ?? "∞"}/day${c.capped ? " — CAPPED" : ""}`).join(", ")) : "none"}<br>
+Set them on the <a href="/owner/">owner page</a>.</p>
+</details>
+<details class="section"><summary>Audit timeline (latest ${auditEvents.length})</summary>
+<div class="table-wrap"><table><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr>${auditRows || '<tr><td colspan="5">none yet</td></tr>'}</table></div>
+</details>
+<details class="section"><summary>Registered OAuth clients</summary>
+<div class="table-wrap"><table><tr><th>Client name</th><th>Client ID</th></tr>${clientRows || '<tr><td colspan="2">none yet</td></tr>'}</table></div>
+</details>
 <script>
 document.querySelectorAll("[data-filter]").forEach((chip) => {
   chip.addEventListener("click", () => {
