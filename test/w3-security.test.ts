@@ -299,6 +299,77 @@ describe("W-3.3 per-IP attempt limits", () => {
   });
 });
 
+describe("W-3.3 owner password attempts, not background requests", () => {
+  it("does not rate-limit or globally lock out repeated anonymous PWA and status fetches", async () => {
+    const cfg = baseCfg({
+      port: PORT + 40,
+      ownerPort: OWNER_PORT + 40,
+      rateLimitMaxAttempts: 5,
+      rateLimitLockoutThreshold: 20,
+    });
+    const built = await buildApp(cfg, { pool });
+    await built.ownerApp.listen({ port: cfg.ownerPort, host: "127.0.0.1" });
+    try {
+      const base = `http://127.0.0.1:${cfg.ownerPort}`;
+      const ip = "10.42.0.123";
+      for (let i = 0; i < 22; i++) {
+        const path = i % 2 ? "/spike/status" : "/owner/manifest.webmanifest";
+        const res = await fetch(`${base}${path}`, { headers: { "X-Forwarded-For": ip } });
+        expect(res.status).toBe(401);
+      }
+      for (const authorization of ["Bearer nope", "Basic"]) {
+        const res = await fetch(`${base}/owner/`, {
+          headers: { Authorization: authorization, "X-Forwarded-For": ip },
+        });
+        expect(res.status).toBe(401);
+      }
+      expect(built.authGuard.failuresInWindow()).toBe(0);
+      expect(built.authGuard.isLocked()).toBe(false);
+      const audit = await pool.query(
+        "SELECT count(*)::integer AS n FROM audit_events WHERE action = 'auth.failed_login' AND detail->>'ip' = $1",
+        [ip],
+      );
+      expect(audit.rows[0].n).toBe(0);
+      const owner = await fetch(`${base}/owner/`, {
+        headers: { ...OWNER_AUTH, "X-Forwarded-For": ip },
+      });
+      expect(owner.status).toBe(200);
+    } finally {
+      await built.ownerApp.close();
+    }
+  });
+
+  it("lets a valid Basic password sign in after wrong passwords exhaust the per-IP bucket", async () => {
+    const cfg = baseCfg({
+      port: PORT + 50,
+      ownerPort: OWNER_PORT + 50,
+      rateLimitMaxAttempts: 5,
+      rateLimitLockoutThreshold: 5,
+    });
+    const built = await buildApp(cfg, { pool });
+    await built.ownerApp.listen({ port: cfg.ownerPort, host: "127.0.0.1" });
+    try {
+      const base = `http://127.0.0.1:${cfg.ownerPort}`;
+      const ip = "10.42.0.124";
+      for (let i = 0; i < 5; i++) {
+        const res = await fetch(`${base}/owner/`, {
+          headers: { ...WRONG_AUTH, "X-Forwarded-For": ip },
+        });
+        expect(res.status).toBe(i === 4 ? 429 : 401);
+      }
+      expect(built.authGuard.isLocked()).toBe(true);
+      const owner = await fetch(`${base}/owner/`, {
+        headers: { ...OWNER_AUTH, "X-Forwarded-For": ip },
+      });
+      expect(owner.status).toBe(200);
+      expect(await owner.text()).toContain("Login lockout active");
+      expect(built.authGuard.failuresInWindow()).toBe(5);
+    } finally {
+      await built.ownerApp.close();
+    }
+  });
+});
+
 describe("W-3.3 global lockout and audit", () => {
   it("locks out after 20 failed logins, logs every try, and only the owner clears it", async () => {
     // The main app's lockout threshold is the default 20. Earlier tests in

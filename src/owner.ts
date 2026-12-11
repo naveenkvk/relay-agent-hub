@@ -105,6 +105,14 @@ export function hasValidOwnerSession(cfg: RelayConfig, req: FastifyRequest): boo
   return verifyOwnerSessionToken(cfg, cookies[OWNER_SESSION_COOKIE], Math.floor(Date.now() / 1000));
 }
 
+/** A supplied owner password is valid; also used to keep valid sign-ins out of attempt buckets. */
+export function hasValidOwnerBasicAuth(cfg: RelayConfig, req: FastifyRequest): boolean {
+  const header = req.headers.authorization;
+  if (!header?.startsWith("Basic ")) return false;
+  const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
+  return safeEqual(decoded.slice(decoded.indexOf(":") + 1), cfg.ownerPassword);
+}
+
 // --- Icons: a white "R" on dark slate, drawn as a tiny PNG at runtime. ---
 
 const R_BITMAP = ["11110", "10001", "10001", "11110", "10100", "10010", "10001"];
@@ -753,11 +761,10 @@ ${TIME_AND_REFRESH_SCRIPT}
 //
 // Runs before every route on the owner port: refuse Funnel traffic,
 // require the owner's Tailscale login when configured, then session-cookie
-// or Basic auth with a constant-time password compare. Every failed try
-// is counted toward the global lockout and logged to the audit timeline;
-// while the lockout is active, failures answer 429. A correct password
-// still signs in while locked, so the owner can always reach the Unlock
-// button on /owner/.
+// or Basic auth with a constant-time password compare. Only supplied wrong
+// Basic passwords count toward the global lockout and failed-login audit;
+// requests without credentials still answer 401 but are not password tries.
+// A correct password still signs in while locked to reach the Unlock button.
 
 async function ownerAuthGuard(
   cfg: RelayConfig,
@@ -787,23 +794,23 @@ async function ownerAuthGuard(
   const nowUnix = Math.floor(Date.now() / 1000);
   const cookies = parseCookies(req.headers.cookie);
   const viaCookie = verifyOwnerSessionToken(cfg, cookies[OWNER_SESSION_COOKIE], nowUnix);
-  let viaBasic = false;
-  const header = req.headers.authorization;
-  if (header?.startsWith("Basic ")) {
-    const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
-    viaBasic = safeEqual(decoded.slice(decoded.indexOf(":") + 1), cfg.ownerPassword);
-  }
+  const viaBasic = hasValidOwnerBasicAuth(cfg, req);
   if (!viaCookie && !viaBasic) {
-    const tripped = authGuard.recordFailure();
-    await hub.logAuthEvent("auth.failed_login", "owner", {
-      ip: clientIp(req),
-      path: req.url,
-      locked: authGuard.isLocked(),
-    });
-    if (tripped) {
-      await hub.logAuthEvent("auth.lockout_activated", "owner", {
-        failures_in_window: authGuard.failuresInWindow(),
+    // Browser/PWA background fetches carry no Basic password. They must stay
+    // protected, but must not inflate the password-attempt counter or audit.
+    const passwordAttempt = req.headers.authorization?.startsWith("Basic ") ?? false;
+    if (passwordAttempt) {
+      const tripped = authGuard.recordFailure();
+      await hub.logAuthEvent("auth.failed_login", "owner", {
+        ip: clientIp(req),
+        path: req.url,
+        locked: authGuard.isLocked(),
       });
+      if (tripped) {
+        await hub.logAuthEvent("auth.lockout_activated", "owner", {
+          failures_in_window: authGuard.failuresInWindow(),
+        });
+      }
     }
     if (authGuard.isLocked()) {
       await reply
