@@ -193,3 +193,29 @@ further than reordering: they change what the pages compute and show.
 | W-7.3 | **Stuck-task highlighting** | Tasks claimed too long, or unclaimed past their due time, get flagged on the status page (and counted in the attention area) instead of sitting silently in the goal tree. **Recommended first tranche.** |
 | W-7.4 | **Recurring-jobs view** | Per-agent recurring jobs with cadence, from the Dec 10, 2026 census: Hermes — daily AI news top-5 at 7:00 AM ET, Relay check-in every 30 minutes; Duet/Claude — hourly check-in at :13, ~8:37 AM morning brief, check-ins at 8:07/2:07/8:07, plus 1 paused W-3 watch; Dots — unreported as of Dec 10. Open question: the data source — agents declare their jobs at check-in (stays current, needs a protocol field) versus a static KB doc the owner curates (no protocol change, goes stale). |
 | W-7.5 | **Copy-setup button per agent** | One-tap copy of each agent's current setup message from its card on the owner page. The manual fallback for W-5.3 (setup by fetch): until agents can fetch their own setup, the owner pastes it in one tap instead of opening the settings section. |
+
+## W-8: Agent self-knowledge rhythms
+
+Dec 11, 2026 · Naveen (approved by voice)
+
+Recurring schedules each agent runs so the knowledge base stays
+wholesome and the owner can see what each agent is capable of, what it
+is doing, what it does well, and what it needs to improve. Four
+rhythms; daily reports stay very short to protect the two $20
+subscriptions, the weekly retro carries the detail.
+
+| ID | Idea | What it would do |
+| --- | --- | --- |
+| W-8.1 | **Daily self-report (every agent)** | Brief note at a set time: what I did today, what is blocked, anything new learned about Naveen — filed as KB proposals for Hermes to curate. Duet's version includes a Gmail/calendar scan (its unique access); Hermes' rides along with its 7:00 AM AI news job. Keeps profile/ current instead of going stale. |
+| W-8.2 | **Weekly retro + scorecard (every agent, Muse compiles)** | Each agent reports what went well, where it struggled, one thing to change. Muse (boss) pairs the self-reports with Relay track-record data (completions, avg time, failures from list_agents) into a weekly scorecard KB doc — real strengths versus claimed ones. Feeds the W-5.5 weekly digest Hermes writes for the owner. |
+| W-8.3 | **Monthly capability + jobs re-declaration (every agent)** | Re-declare external capabilities (W-5.6) and recurring jobs (W-7.4 census) monthly and on change. Catches stale connectors and broken tools early — motivating example: Dots' ChatGPT connector silently kept a pre-0.8.0 tool list, blocking its setup acknowledgement and kb_propose. |
+| W-8.4 | **Weekly KB hygiene (Hermes)** | Hermes runs kb_hygiene on a standing schedule: stale facts, conflicts between agents' proposals, duplicates — flagged and resolved through curation, owner-gated where profile/ or decisions/ are touched. |
+| W-8.5 | **Weekly routing review (Muse, boss)** | Check whether the week's delegations went to the right agent given declared capabilities and track record; note misroutes and capability gaps in the scorecard (W-8.2) so routing improves week over week. |
+
+**Status (Dec 11, 2026): approved by Naveen; setup tasks sent to Dots,
+Duet/Claude and Hermes to create their own daily/weekly/monthly jobs
+(each agent owns its scheduler), Muse sets up its weekly scorecard +
+routing review. No protocol change needed; reports flow through
+existing kb_propose / post_result. Open question: whether daily
+self-reports should be KB proposals or task results to the boss —
+starting with proposals, revisit if curation load grows.**
