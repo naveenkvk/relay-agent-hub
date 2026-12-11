@@ -8,7 +8,7 @@ import { RelayStore } from "./db/store.js";
 import { Hub } from "./hub.js";
 import { PushService, type PushSendFn } from "./push.js";
 import { AuthGuard, clientIp } from "./auth-guard.js";
-import { hasValidOwnerSession, registerOwnerPages } from "./owner.js";
+import { hasValidOwnerBasicAuth, hasValidOwnerSession, registerOwnerPages } from "./owner.js";
 import { registerOAuth, verifyAccessToken } from "./oauth.js";
 import { registerApi } from "./api.js";
 import { buildMcpServer } from "./mcp.js";
@@ -92,17 +92,18 @@ export async function buildApp(
   registerOAuth(app, cfg, store, hub, authGuard);
   registerApi(app, cfg, hub);
 
-  // W-3.1: the owner pages live on a second listener, the owner port, so
-  // nothing on the public port can ever serve them. The rate limit here is
-  // global to this app (it serves only owner pages), but requests carrying
-  // a valid owner session are allow-listed — they are not password
-  // attempts, and the pages auto-reload every 10 seconds.
+  // Count only supplied wrong Basic passwords. Anonymous PWA assets and
+  // status reloads must still answer 401, not consume attempts; valid Basic
+  // must reach the guard even if this IP previously exhausted its bucket.
   const ownerApp = Fastify({ logger: true });
   await ownerApp.register(formbody);
   await ownerApp.register(rateLimit, {
     global: true,
     ...attemptLimit(cfg),
-    allowList: (req) => hasValidOwnerSession(cfg, req),
+    allowList: (req) =>
+      hasValidOwnerSession(cfg, req) ||
+      !req.headers.authorization?.startsWith("Basic ") ||
+      hasValidOwnerBasicAuth(cfg, req),
   });
   registerOwnerPages(ownerApp, cfg, hub, push, store, authGuard);
 
