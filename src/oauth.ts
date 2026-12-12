@@ -5,6 +5,7 @@ import type { RelayStore } from "./db/store.js";
 import type { Hub } from "./hub.js";
 import { AuthGuard, clientIp, safeEqual } from "./auth-guard.js";
 import { newId, newSecret, type OAuthClient, type TokenRecord } from "./store.js";
+import { pageShell } from "./ui.js";
 
 /**
  * Minimal OAuth 2.1 authorization server:
@@ -195,17 +196,14 @@ export function registerOAuth(
           `<option value="${esc(a.agent_id)}">${esc(a.label)} (${esc(a.agent_id)})${a.registry_status === "pending" ? " — awaiting first check-in" : ""}</option>`,
       )
       .join("");
-    const html = `<!doctype html>
-<html><head><meta charset="utf-8"><title>Relay — connect an agent</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>body{font-family:system-ui,sans-serif;max-width:30rem;margin:3rem auto;padding:0 1rem}label{display:block;margin:.9rem 0 .3rem}input,select{width:100%;padding:.5rem;font-size:1rem}button{margin-top:1.2rem;padding:.6rem 1.2rem;font-size:1rem}</style>
-</head><body>
-<h1>Connect to Relay</h1>
-<p><strong>${esc(client.client_name ?? client.client_id)}</strong> wants to connect to your Relay hub
-with scope <code>${esc(q.scope ?? RELAY_SCOPE)}</code>.</p>
-<p>Pick which registered agent this connection acts as — Claude and Duet
-share one Claude account connector, so the choice matters. It is bound
-to the tokens issued.</p>
+    const html = pageShell({
+      title: "connect an agent",
+      active: null,
+      narrow: true,
+      body: `<div class="page-head"><h1>Connect to Relay</h1>
+<p class="lede"><strong>${esc(client.client_name ?? client.client_id)}</strong> wants to connect to your Relay hub with scope <code>${esc(q.scope ?? RELAY_SCOPE)}</code>.</p></div>
+<section class="card">
+<p class="meta">Pick which registered agent this connection acts as — Claude and Duet share one Claude account connector, so the choice matters. It is bound to the tokens issued.</p>
 <form method="post" action="/authorize/consent">
 ${hidden("client_id", q.client_id)}${hidden("redirect_uri", q.redirect_uri)}${hidden("state", q.state)}
 ${hidden("scope", q.scope ?? RELAY_SCOPE)}${hidden("code_challenge", q.code_challenge)}
@@ -215,12 +213,13 @@ ${hidden("resource", q.resource)}
 ${agentOptions}
 <option value="">Other (unregistered — type a name below)</option>
 </select>
-<label for="agent_label">Other agent name (only when "Other" is picked)</label>
-<input id="agent_label" name="agent_label" value="${esc(client.client_name ?? "")}" placeholder="e.g. claude, duet, dots, hermes">
+<label for="agent_label">Other agent name <span class="hint">(only when "Other" is picked)</span></label>
+<input id="agent_label" name="agent_label" type="text" value="${esc(client.client_name ?? "")}" placeholder="e.g. claude, duet, dots, hermes">
 <label for="password">Owner password</label>
 <input id="password" name="password" type="password" required autocomplete="current-password">
-<button type="submit">Approve connection</button>
-</form></body></html>`;
+<div class="btn-row"><button class="primary" type="submit">Approve connection</button></div>
+</form></section>`,
+    });
     return reply.type("text/html").send(html);
   });
 

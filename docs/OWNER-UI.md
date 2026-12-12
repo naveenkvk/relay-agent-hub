@@ -61,3 +61,80 @@ chips and the push-notification enable flow.
   [WISHLIST.md](WISHLIST.md) (unified needs-you queue, stale-agent
   warnings, stuck-task highlighting, recurring-jobs view, per-agent
   copy-setup button).
+
+## Design system (Dec 12, 2026 redesign)
+
+Owner feedback: the pages "look basic and vibe coded"; direction chosen:
+clean minimal, Linear-style. Visual redesign only — every route, form
+field, control, the relevance-first ordering above, auto-refresh
+(paused while typing or a section is open), and the security guards are
+unchanged. No protocol bump, no new dependencies, no external requests
+(the pages live on the tailnet, so no webfont or CDN calls).
+
+All owner-facing pages — `/owner/`, `/owner/agents` (+ new / connect /
+edit), `/owner/results`, `/spike/status`, and the OAuth consent screen —
+now render through one shell (`pageShell` in `src/ui.ts`): sticky
+blurred top bar with the Relay wordmark, nav (Approvals · Agents ·
+Results · Status, active state marked), and a protocol-version pill.
+The stylesheet is the design system; page files carry no CSS of their
+own. Keep it that way: new owner UI uses these tokens and components,
+not one-off styles.
+
+### Tokens
+
+CSS custom properties on `:root`, redefined under
+`prefers-color-scheme: dark`. Dark is the primary treatment (near-black
+`#08090a` ground, `#101112` surfaces, hairline white-alpha borders);
+light is equally deliberate (soft `#f7f8f8` ground, white surfaces).
+One accent — indigo `#5e6ad2` — used for primary actions, links, focus
+rings and the wordmark tile, and nothing else. Semantic colours only
+where they mean something: green online/active, amber
+attention/pending/risk, red danger/retired/offline, each with a tinted
+background variant. Radius 10px cards / 7px controls; shadows are
+barely-there in light mode, near-absent in dark (borders do the work).
+
+### Type
+
+System stack (`-apple-system` first — the owner checks from iOS; Inter
+if present), 15px base, tight heading tracking (-0.02em), muted
+secondary/tertiary text tiers instead of bold-everything, tabular
+numbers for stats, counts and times, monospace only for ids, payloads,
+tokens and setup messages. Uppercase micro-labels are reserved for
+table headers.
+
+### Components
+
+- **Agent cards** — avatar initials on a muted per-agent tint
+  (deterministic from the agent id), name + mono id, status dot with a
+  soft halo, badge row (setup version, usage, capabilities, tier),
+  actions pinned to the card foot. Grid, stacking to one column on
+  phones.
+- **Badges** — pill, hairline border, tabular numbers; `risk` amber,
+  `ok` green, `bad` red. Status dots carry a halo ring in their tint.
+- **Buttons** — primary (accent), default (surface + hairline),
+  ghost, danger (red text/border, fills on hover); `approve`/`deny`
+  keep their class names and meanings. Hover, active-press and
+  focus-visible states on everything interactive.
+- **Tables** — wrapped in a card surface, uppercase micro headers on a
+  tinted strip, row hover, numeric columns right-aligned, horizontal
+  scroll on phones.
+- **Copy blocks** — setup messages, tokens and connector URLs sit in a
+  mono textarea with the Copy button overlaid top-right.
+- **Empty states** — dashed-border panel, one plain sentence plus a
+  hint ("All clear — approvals and questions from your agents will
+  appear here"). No emoji anywhere in the chrome.
+- **Forms** — 7px-radius inputs, accent focus ring, checkbox/radio
+  rows with real hit targets, 40px minimum button height on phones.
+- **Collapsible sections** — card surfaces with a chevron that rotates;
+  the auto-refresh pause while one is open is unchanged.
+
+### Rules for future UI work
+
+1. Add tokens/components to `src/ui.ts`; never inline a `<style>` block
+   or hard-coded colour in a page file.
+2. Colour means state. If it isn't online/attention/danger/primary, it
+   is a gray.
+3. Both colour schemes get designed, not inverted: check contrast of
+   muted text and badge tints in dark before shipping.
+4. Phone width first for anything the owner acts on (approvals,
+   pause/resume); wide tables scroll, cards stack.

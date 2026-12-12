@@ -22,7 +22,7 @@ Relay is a self-hosted hub that lets one orchestrator agent hand work to other a
 | [Phase 8](docs/PHASE8.md) | W-5 delegation feedback + capability registry: task status reads (`get_task`, `list_delegated_tasks`), results back to the sender (`delegated_results`, `result_ready` wake), duplicate guard on `create_task`, capability declaration + routing by `required_capability`; Hermes deploy steps, 0.9.0 setup messages | You are upgrading to Phase 8 |
 | [Phase 9](docs/PHASE9.md) | W-6 agent onboarding: database agent registry seeded with the original four, preset tiles (Muse, Dots, Duet, Grok, Wajo/Fo, Hermes, OpenClaw, Custom), guided connect steps with token-shown-once, consent screen lists registry agents, pending → active at first check-in, enforced tool permissions, edit/rotate/retire; Hermes deploy steps, 0.10.0 setup messages | You are upgrading to Phase 9 |
 | [Phase 10](docs/PHASE10.md) | W-9 semantic KB search: local all-MiniLM embedding service, chunked hybrid ranking with trust-filter-before-ranking, exact keyword fallback when the service is down; Hermes deploy steps incl. embedding-service setup, 0.11.0 setup messages | You are upgrading to Phase 10 |
-| [Owner UI](docs/OWNER-UI.md) | Relevance-first owner pages: needs-your-attention first, agents/tasks/results next, settings/trust/audit collapsed at the bottom; UI-only, protocol unchanged | You are changing the owner pages |
+| [Owner UI](docs/OWNER-UI.md) | Relevance-first owner pages (needs-your-attention first, settings/trust/audit collapsed) and the Dec 12 clean-minimal design system: tokens, shell, components; UI-only, protocol unchanged | You are changing the owner pages |
 
 ## At a glance
 

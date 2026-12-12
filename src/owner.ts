@@ -36,7 +36,7 @@ import type { PushService } from "./push.js";
  * controlled and navigator.serviceWorker.ready would never resolve.
  */
 
-import { SHARED_CSS, TIME_AND_REFRESH_SCRIPT, agentDot, esc, plainLead, riskBadges, timeTag } from "./ui.js";
+import { COPY_SCRIPT, TIME_AND_REFRESH_SCRIPT, agentDot, avatar, emptyState, esc, pageShell, plainLead, riskBadges, timeTag } from "./ui.js";
 
 // --- Owner session cookie ---
 //
@@ -114,7 +114,7 @@ export function hasValidOwnerBasicAuth(cfg: RelayConfig, req: FastifyRequest): b
   return safeEqual(decoded.slice(decoded.indexOf(":") + 1), cfg.ownerPassword);
 }
 
-// --- Icons: a white "R" on dark slate, drawn as a tiny PNG at runtime. ---
+// --- Icons: a white "R" on the accent indigo, drawn as a tiny PNG at runtime. ---
 
 const R_BITMAP = ["11110", "10001", "10001", "11110", "10100", "10010", "10001"];
 
@@ -144,7 +144,7 @@ function pngChunk(type: string, data: Buffer): Buffer {
 }
 
 function makeIcon(size: number): Buffer {
-  const bg = [30, 41, 59];
+  const bg = [76, 88, 196];
   const fg = [255, 255, 255];
   const raw = Buffer.alloc(size * (size * 3 + 1));
   const cell = size / 10;
@@ -242,8 +242,8 @@ function pendingCard(a: ApprovalView): string {
 <form method="post" action="/owner/decide">
 <input type="hidden" name="id" value="${esc(a.id)}">
 <label>Note (optional)<br><input type="text" name="note"></label>
-<p><button class="approve" type="submit" name="decision" value="approved">Approve</button>
-<button class="deny" type="submit" name="decision" value="denied">Deny</button></p>
+<div class="btn-row"><button class="approve" type="submit" name="decision" value="approved">Approve</button>
+<button class="deny" type="submit" name="decision" value="denied">Deny</button></div>
 </form></section>`;
   }
   const options = (a.options ?? [])
@@ -258,7 +258,7 @@ function pendingCard(a: ApprovalView): string {
 <input type="hidden" name="id" value="${esc(a.id)}">
 ${options}
 <label>Answer / note<br><input type="text" name="note"></label>
-<p><button type="submit">Send answer</button></p>
+<div class="btn-row"><button class="primary" type="submit">Send answer</button></div>
 </form></section>`;
 }
 
@@ -276,7 +276,7 @@ function phase5Section(rules: ApprovalRuleView[], caps: AgentCapView[]): string 
     .map(
       (r) =>
         `<tr><td>${r.id}</td><td>${esc(r.agent_id)}</td><td>${esc(r.category)}</td><td>${r.enabled ? "enabled" : "disabled"}</td>` +
-        `<td><form method="post" action="/owner/rules/delete"><input type="hidden" name="id" value="${r.id}"><button type="submit">Delete</button></form></td></tr>`,
+        `<td><form method="post" action="/owner/rules/delete"><input type="hidden" name="id" value="${r.id}"><button type="submit" class="small ghost">Delete</button></form></td></tr>`,
     )
     .join("");
   const capRows = caps
@@ -288,19 +288,19 @@ function phase5Section(rules: ApprovalRuleView[], caps: AgentCapView[]): string 
     .join("");
   return `<h2>Approval rules (auto-approve, AP-5)</h2>
 <p class="meta">An enabled rule auto-approves approval requests from exactly that agent in exactly that category. The payload hash still binds (AP-6) and every auto-approval is audit-logged. Questions are never auto-approved.</p>
-<table><tr><th>ID</th><th>Agent</th><th>Category</th><th>State</th><th></th></tr>${ruleRows || '<tr><td colspan="5">no rules</td></tr>'}</table>
+<div class="table-wrap"><table><thead><tr><th>ID</th><th>Agent</th><th>Category</th><th>State</th><th></th></tr></thead><tbody>${ruleRows || '<tr><td colspan="5">no rules</td></tr>'}</tbody></table></div>
 <section class="card"><form method="post" action="/owner/rules">
 <label>Agent id<br><input type="text" name="agent_id" required></label>
 <label>Category<br><input type="text" name="category" required></label>
 <label class="opt"><input type="checkbox" name="enabled" value="1" checked> Enabled</label>
-<p><button type="submit">Save rule</button></p></form></section>
+<div class="btn-row"><button class="primary" type="submit">Save rule</button></div></form></section>
 <h2>Budget caps (per agent, per day)</h2>
-<table><tr><th>Agent</th><th>Task cap</th><th>Usage cap</th><th>Done today</th><th>Units today</th><th>State</th></tr>${capRows || '<tr><td colspan="6">no caps</td></tr>'}</table>
+<div class="table-wrap"><table><thead><tr><th>Agent</th><th class="num">Task cap</th><th class="num">Usage cap</th><th class="num">Done today</th><th class="num">Units today</th><th>State</th></tr></thead><tbody>${capRows || '<tr><td colspan="6">no caps</td></tr>'}</tbody></table></div>
 <section class="card"><form method="post" action="/owner/caps">
 <label>Agent id<br><input type="text" name="agent_id" required></label>
 <label>Daily task cap (blank = none)<br><input type="text" name="daily_task_cap" inputmode="numeric"></label>
 <label>Daily usage cap (blank = none)<br><input type="text" name="daily_usage_cap" inputmode="numeric"></label>
-<p><button type="submit">Save cap</button></p></form></section>`;
+<div class="btn-row"><button class="primary" type="submit">Save cap</button></div></form></section>`;
 }
 
 function trustSection(agents: AgentTrustView[], settings: TrustSettings): string {
@@ -312,20 +312,20 @@ function trustSection(agents: AgentTrustView[], settings: TrustSettings): string
     .join("");
   return `<h2>Trust tiers &amp; compartments (Phase 6, W-1)</h2>
 <p class="meta">Tier 1 is most trusted. An agent reads a KB document only within its own compartments, and only when its tier is at least as trusted as the document's sensitivity (or it is named in the document's allowed agents). Tiers and compartments are yours alone — no agent can change them.</p>
-<table><tr><th>Agent</th><th>ID</th><th>Trust tier</th><th>Compartments</th></tr>${agentRows || '<tr><td colspan="4">no agents yet</td></tr>'}</table>
+<div class="table-wrap"><table><thead><tr><th>Agent</th><th>ID</th><th class="num">Trust tier</th><th>Compartments</th></tr></thead><tbody>${agentRows || '<tr><td colspan="4">no agents yet</td></tr>'}</tbody></table></div>
 <section class="card"><form method="post" action="/owner/trust/tier">
 <label>Agent id<br><input type="text" name="agent_id" required></label>
 <label>Trust tier (1–3)<br><input type="text" name="trust_tier" inputmode="numeric" required></label>
-<p><button type="submit">Save tier</button></p></form></section>
+<div class="btn-row"><button class="primary" type="submit">Save tier</button></div></form></section>
 <section class="card"><form method="post" action="/owner/trust/compartments">
 <label>Agent id<br><input type="text" name="agent_id" required></label>
 <label>Compartments (comma-separated: personal, work — blank restores the default)<br><input type="text" name="compartments"></label>
-<p><button type="submit">Save compartments</button></p></form></section>
+<div class="btn-row"><button class="primary" type="submit">Save compartments</button></div></form></section>
 <section class="card"><form method="post" action="/owner/trust/settings">
 <label>Combination guard: distinct sensitive documents (travel, location, routine, people) an agent below tier 1 may be served in 24h before you are notified<br><input type="text" name="guard_threshold" inputmode="numeric" value="${settings.guard_threshold}"></label>
 <label>Guard-exempt agent ids (comma-separated)<br><input type="text" name="guard_exempt_agents" value="${esc(settings.guard_exempt_agents.join(", "))}"></label>
 <label class="opt"><input type="checkbox" name="search_stubs_for_tier3" value="1"${settings.search_stubs_for_tier3 ? " checked" : ""}> Let tier-3 agents see routing-hint stubs (path + title only) in KB search</label>
-<p><button type="submit">Save trust settings</button></p></form></section>`;
+<div class="btn-row"><button class="primary" type="submit">Save trust settings</button></div></form></section>`;
 }
 
 function trustDashboardSection(dash: TrustDashboard): string {
@@ -336,9 +336,11 @@ function trustDashboardSection(dash: TrustDashboard): string {
     .map((a) => {
       const byTier = a.visible_by_tier.map((v) => `${v.count} at tier ${v.sensitivity_tier}`).join(" · ");
       return (
-        `<div class="agent-card"><strong>${esc(a.label)}</strong> <span class="meta">(${esc(a.agent_id)})</span><br>` +
-        `trust tier ${a.trust_tier} · compartments: ${esc(a.compartments.join(", "))}<br>` +
-        `can see ${a.visible_count} of ${dash.documents.length} documents (${esc(byTier)})</div>`
+        `<div class="agent-card"><div class="agent-head">${avatar(a.label, a.agent_id)}<div>` +
+        `<div class="agent-name">${esc(a.label)}</div><div class="agent-id">${esc(a.agent_id)}</div></div></div>` +
+        `<div class="agent-flags"><span class="badge">tier ${a.trust_tier}</span>` +
+        a.compartments.map((c) => `<span class="badge">${esc(c)}</span>`).join("") + `</div>` +
+        `<span class="meta">Can see ${a.visible_count} of ${dash.documents.length} documents (${esc(byTier)})</span></div>`
       );
     })
     .join("");
@@ -351,8 +353,8 @@ function trustDashboardSection(dash: TrustDashboard): string {
     )
     .join("");
   return `<h2>What each agent can see (W-1.9)</h2>
-<div>${agentCards || "no agents yet"}</div>
-<table><tr><th>Document</th><th>Sensitivity</th><th>Compartment</th><th>Categories</th><th>Allowed agents</th><th>Exposed to</th></tr>${docRows || '<tr><td colspan="6">no documents yet</td></tr>'}</table>
+<div class="agent-grid">${agentCards || emptyState("No agents yet")}</div>
+<div class="table-wrap"><table><thead><tr><th>Document</th><th class="num">Sensitivity</th><th>Compartment</th><th>Categories</th><th>Allowed agents</th><th>Exposed to</th></tr></thead><tbody>${docRows || '<tr><td colspan="6">no documents yet</td></tr>'}</tbody></table></div>
 <p class="meta">"Exposed to" is derived from Relay's audit log of document serves since the Phase 6 upgrade: once a document has been served to an agent, raising its sensitivity later cannot un-share it from that agent.</p>`;
 }
 
@@ -371,17 +373,6 @@ export function tellItNowMessage(label: string, waiting: AgentWaitingView): stri
     `Include your setup acknowledgement (protocol ${PROTOCOL_VERSION}) in the check-in.`
   );
 }
-
-const COPY_SCRIPT = `<script>
-function copyText(id, btn) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  const done = () => { if (btn) { const t = btn.textContent; btn.textContent = "Copied"; setTimeout(() => { btn.textContent = t; }, 1500); } };
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(el.value).then(done).catch(() => { el.select(); document.execCommand("copy"); done(); });
-  } else { el.select(); document.execCommand("copy"); done(); }
-}
-</script>`;
 
 /**
  * Agent status + kill switch (Phase 7, W-4) — relevance-first layout:
@@ -420,31 +411,35 @@ function agentControlSection(
         .filter(Boolean)
         .join(" ");
       const declined = r.setup_permissions?.declined?.length
-        ? `<br><span class="meta">declined permissions: ${esc(r.setup_permissions.declined.join(", "))}</span>`
+        ? `<span class="meta">declined permissions: ${esc(r.setup_permissions.declined.join(", "))}</span>`
         : "";
-      return `<div class="agent-card"><span class="dot ${dot.cls}"></span><strong>${esc(r.label)}</strong> <span class="meta">(${esc(r.agent_id)})</span><br>
-${esc(dot.word)} · last check-in ${r.last_check_in_at ? timeTag(r.last_check_in_at) : "never"}<br>
-${flags}${declined}<br><span class="meta">${w.open_tasks} open task(s), ${w.pending_answers} answer(s) waiting</span>
-<form method="post" action="/owner/pause" style="display:inline">
+      return `<div class="agent-card">
+<div class="agent-head">${avatar(r.label, r.agent_id)}<div>
+<div class="agent-name">${esc(r.label)}</div><div class="agent-id">${esc(r.agent_id)}</div></div></div>
+<div class="agent-status"><span class="dot ${dot.cls}"></span>${esc(dot.word)}<span class="meta">· last check-in ${r.last_check_in_at ? timeTag(r.last_check_in_at) : "never"}</span></div>
+<div class="agent-flags">${flags}</div>${declined}
+<span class="meta">${w.open_tasks} open task(s) · ${w.pending_answers} answer(s) waiting</span>
+<div class="agent-actions">
+<form method="post" action="/owner/pause">
 <input type="hidden" name="agent_id" value="${esc(r.agent_id)}">
 <input type="hidden" name="paused" value="${r.paused ? "0" : "1"}">
-<button type="submit" class="${r.paused ? "approve" : "deny"}">${r.paused ? "Resume" : "Pause"}</button>
-</form>
-<details><summary>Tell it now (copy-ready check-in message)</summary>
-<textarea id="tell-${i}" rows="4" readonly style="width:100%">${esc(tellItNowMessage(r.label, w))}</textarea>
-<p><button type="button" onclick="copyText('tell-${i}', this)">Copy message</button></p></details></div>`;
+<button type="submit" class="small ${r.paused ? "approve" : "deny"}">${r.paused ? "Resume" : "Pause"}</button>
+</form></div>
+<details><summary>Tell it now</summary>
+<div class="copy-block"><textarea id="tell-${i}" rows="4" readonly>${esc(tellItNowMessage(r.label, w))}</textarea>
+<button type="button" class="small copy-btn" onclick="copyText('tell-${i}', this)">Copy</button></div></details></div>`;
     })
     .join("");
   return `<h2>Agents</h2>
 <p class="meta">Pause stops an agent taking new work — check-ins show it paused, claims and new assignments are refused, and Relay flags an agent that keeps claiming or completing work while paused. Pause-all is the kill switch for every agent at once${settings.pause_all ? " — <strong>it is ON now</strong>" : ""}.</p>
-<p><form method="post" action="/owner/pause-all" style="display:inline">
+<div class="btn-row"><form method="post" action="/owner/pause-all">
 <input type="hidden" name="paused" value="${settings.pause_all ? "0" : "1"}">
-<button type="submit" class="${settings.pause_all ? "approve" : "deny"}">${settings.pause_all ? "Resume all agents" : "Pause ALL agents"}</button>
+<button type="submit" class="${settings.pause_all ? "approve" : "deny"}">${settings.pause_all ? "Resume all agents" : "Pause all agents"}</button>
 </form>
-<a href="/owner/agents"><button type="button">Agents (add / edit / retire)</button></a>
-<a href="/owner/results"><button type="button">Results inbox</button></a>
-<a href="/owner/export.json"><button type="button">Download owner export (JSON)</button></a></p>
-<div>${cards || "no agents yet"}</div>
+<a class="btn" href="/owner/agents">Add / edit / retire</a>
+<a class="btn" href="/owner/results">Results inbox</a>
+<a class="btn ghost" href="/owner/export.json">Download owner export (JSON)</a></div>
+<div class="agent-grid">${cards || emptyState("No agents yet", "Agents appear here after their first check-in.")}</div>
 ${COPY_SCRIPT}`;
 }
 
@@ -467,9 +462,9 @@ function w4SettingsSection(settings: W4Settings, registry: RegistryAgentView[] =
   const setupBlocks = setupEntries
     .map(
       (a, i) => `<details><summary>${esc(a.heading)} — setup message (protocol ${PROTOCOL_VERSION})</summary>
-<textarea id="setup-${i}" rows="14" readonly style="width:100%">${esc(a.text)}</textarea>
-<p><button type="button" onclick="copyText('setup-${i}', this)">Copy setup message</button>
-<a href="/owner/setup?agent=${esc(a.id)}">Plain text</a></p></details>`,
+<div class="copy-block"><textarea id="setup-${i}" rows="14" readonly>${esc(a.text)}</textarea>
+<button type="button" class="small copy-btn" onclick="copyText('setup-${i}', this)">Copy</button></div>
+<p class="meta"><a href="/owner/setup?agent=${esc(a.id)}">Plain text</a></p></details>`,
     )
     .join("");
   const handoffAgentRows = Object.entries(settings.handoff_by_agent)
@@ -502,7 +497,7 @@ function w4SettingsSection(settings: W4Settings, registry: RegistryAgentView[] =
 <option value="approval">approval</option>
 <option value="clear">clear override</option>
 </select></label>
-<p><button type="submit">Save W-4 settings</button></p></form></section>
+<div class="btn-row"><button class="primary" type="submit">Save W-4 settings</button></div></form></section>
 <h3>Setup messages (protocol ${PROTOCOL_VERSION})</h3>
 <p class="meta">Generated from the same canonical template the docs embed — copy one and paste it to that agent. Its next check-in acknowledgement shows on the agent card above.</p>
 ${setupBlocks}`;
@@ -583,7 +578,7 @@ function ownerKbAttention(kbProposals: KbProposalView[]): string {
         `<li><strong>${esc(p.path)}</strong> (${esc(p.kind)}, proposed by ${esc(p.agent_id)} ${timeTag(p.created_at)}) — needs your approval before it can be applied. <a href="/spike/status#kb-proposals">See it on the status page</a></li>`,
     )
     .join("");
-  return `<section class="card"><h3>Knowledge-base changes waiting on you (${gated.length})</h3><ul>${rows}</ul></section>`;
+  return `<section class="card"><h3>Knowledge-base changes waiting on you (${gated.length})</h3><ul class="plain">${rows}</ul></section>`;
 }
 
 function renderResultsPage(entries: ResultInboxEntry[], roster: RosterEntry[], msg: string | null): string {
@@ -606,35 +601,26 @@ function renderResultsPage(entries: ResultInboxEntry[], roster: RosterEntry[], m
 <p class="meta">${esc(t.id)} · done by ${esc(t.result_by_agent_id ?? "?")}${t.completed_at ? ` · ${timeTag(t.completed_at)}` : ""}${t.goal_id ? ` · goal ${esc(t.goal_id)}` : ""}</p>
 <details><summary>Original instructions</summary><p class="context">${esc(t.instructions)}</p></details>
 <p><strong>Result:</strong> ${esc(t.result_summary ?? "(no summary)")}</p>
-${reviewRows ? `<p><strong>Reviews:</strong></p><ul>${reviewRows}</ul>` : "<p class=\"meta\">No review yet.</p>"}
+${reviewRows ? `<p class="label">Reviews</p><ul class="plain">${reviewRows}</ul>` : "<p class=\"meta\">No review yet.</p>"}
 <form method="post" action="/owner/results/review">
 <input type="hidden" name="task_id" value="${esc(t.id)}">
 <label>Second agent to check this
 <select name="reviewer_agent_id">${reviewers}</select></label>
-<p><button type="submit">Request review</button></p>
+<div class="btn-row"><button class="primary" type="submit">Request review</button></div>
 </form></section>`;
     })
     .join("");
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Relay — results inbox</title>
-<style>
-body{font-family:system-ui,sans-serif;max-width:44rem;margin:1rem auto;padding:0 1rem;color:#0f172a}
-.card{border:1px solid #cbd5e1;border-radius:.6rem;padding:1rem;margin:0 0 1rem}
-.meta{color:#64748b;font-size:.85rem}
-.context{white-space:pre-wrap}
-button{padding:.6rem 1.1rem;border-radius:.5rem;border:1px solid #94a3b8;background:#f8fafc;font-size:1rem}
-select{padding:.5rem;margin:.3rem 0}
-${SHARED_CSS}
-</style></head><body>
-<h1>Relay — results inbox (${entries.length} finished)</h1>
-<p><a href="/owner/">Approvals &amp; agent control</a> · <a href="/spike/status">Status page</a></p>
-${msg ? `<section class="card"><p>${esc(msg)}</p></section>` : ""}
-<p class="meta">One click assigns a second agent a review task linked to the original; its verdict lands back here. The reviewer gets the original task and result, and any attached KB references still resolve against its trust tier.</p>
-${cards || "<p>No finished tasks yet.</p>"}
-${TIME_AND_REFRESH_SCRIPT}
-</body></html>`;
+  return pageShell({
+    title: "results inbox",
+    active: "results",
+    protocolVersion: PROTOCOL_VERSION,
+    narrow: true,
+    body: `<div class="page-head"><h1>Results inbox</h1>
+<p class="lede">${entries.length} finished task${entries.length === 1 ? "" : "s"}. One click assigns a second agent a review task linked to the original; its verdict lands back here. The reviewer gets the original task and result, and any attached KB references still resolve against its trust tier.</p></div>
+${msg ? `<div class="banner">${esc(msg)}</div>` : ""}
+${cards || emptyState("No finished tasks yet", "Completed work lands here, ready for a second-agent review.")}`,
+    scripts: TIME_AND_REFRESH_SCRIPT,
+  });
 }
 
 function renderPage(
@@ -656,16 +642,15 @@ function renderPage(
   // W-3.3: while the global login lockout is active, failed logins answer
   // 429; the owner clears it from here (a correct password still signs in).
   const lockoutBanner = lockout.locked
-    ? `<section class="card"><h3>Login lockout active</h3>
-<p>${lockout.failures} failed owner logins in the last hour. New login attempts are refused until you clear it.</p>
-<form method="post" action="/owner/unlock"><p><button type="submit">Clear lockout</button></p></form></section>`
+    ? `<div class="banner danger"><span><strong>Login lockout active.</strong> ${lockout.failures} failed owner logins in the last hour. New login attempts are refused until you clear it.</span>
+<form method="post" action="/owner/unlock"><button class="primary" type="submit">Clear lockout</button></form></div>`
     : lockout.failures > 0
       ? `<p class="meta">Failed owner logins in the last hour: ${lockout.failures} (lockout trips at ${lockout.threshold}).</p>`
       : "";
   const pushSection = pushEnabled
     ? `<section class="card"><h3>Notifications</h3>
 <p id="push-status">Get a push on this device when an agent asks something.</p>
-<p><button type="button" onclick="enablePush()">Enable notifications on this device</button></p></section>`
+<div class="btn-row"><button class="primary" type="button" onclick="enablePush()">Enable notifications on this device</button></div></section>`
     : `<section class="card"><h3>Notifications</h3>
 <p>Web Push is not configured on the server (VAPID keys unset), so this page works by refresh. Tap refresh after an agent asks, or open the page when a webhook fires.</p></section>`;
   const pushScript = pushKey
@@ -717,40 +702,27 @@ function urlBase64ToUint8Array(b64) {
 }
 </script>`
     : "";
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Relay — approvals</title>
-<link rel="manifest" href="/owner/manifest.webmanifest">
-<meta name="theme-color" content="#1e293b">
-<link rel="icon" href="/owner/icon-192.png">
-<style>
-body{font-family:system-ui,sans-serif;max-width:44rem;margin:1rem auto;padding:0 1rem;color:#0f172a}
-h1{font-size:1.4rem} h3{margin:.2rem 0}
-.card{border:1px solid #cbd5e1;border-radius:.6rem;padding:1rem;margin:0 0 1rem}
-.meta{color:#64748b;font-size:.85rem}
-.context{white-space:pre-wrap}
-pre{white-space:pre-wrap;word-break:break-word;background:#f1f5f9;border-radius:.4rem;padding:.6rem;font-size:.85rem}
-input[type=text]{width:100%;padding:.5rem;margin:.3rem 0;box-sizing:border-box}
-button{padding:.6rem 1.1rem;border-radius:.5rem;border:1px solid #94a3b8;background:#f8fafc;font-size:1rem}
-button.approve{background:#16a34a;color:#fff;border-color:#16a34a}
-button.deny{background:#dc2626;color:#fff;border-color:#dc2626}
-.opt{display:block;padding:.3rem 0}
-table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding:.35rem .5rem;text-align:left;font-size:.9rem}
-${SHARED_CSS}
-</style></head><body>
-<h1>Relay — approvals (${pending.length} pending)</h1>
+  return pageShell({
+    title: "approvals",
+    active: "approvals",
+    protocolVersion: PROTOCOL_VERSION,
+    narrow: true,
+    headExtra: `<link rel="manifest" href="/owner/manifest.webmanifest">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f8f8">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#08090a">
+<link rel="apple-touch-icon" href="/owner/icon-192.png">`,
+    body: `<div class="page-head"><h1>Approvals</h1>
+<p class="lede">${pending.length === 0 ? "Nothing is waiting on a decision." : `${pending.length} decision${pending.length === 1 ? "" : "s"} waiting on you.`}</p></div>
 ${summaryStrip(attentionCount(pending, kbProposals), w4?.roster ?? [])}
-<p><a href="/owner/">Refresh</a> · <a href="/spike/status">Status page</a> · <a href="/owner/results">Results inbox</a></p>
 <h2>Needs your attention</h2>
 ${lockoutBanner}
 ${w4 ? attentionBanners(w4.roster, w4.settings, caps) : ""}
 ${pending.map(pendingCard).join("")}
 ${ownerKbAttention(kbProposals)}
-${pending.length === 0 && attentionCount(pending, kbProposals) === 0 ? "<p>Nothing pending. 🎉</p>" : ""}
+${pending.length === 0 && attentionCount(pending, kbProposals) === 0 ? emptyState("All clear", "Approvals and questions from your agents will appear here.") : ""}
 ${w4 ? agentControlSection(w4.roster, w4.waiting, w4.settings) : ""}
 <h2>Decided</h2>
-<div class="table-wrap"><table><tr><th>Agent</th><th>Kind</th><th>Prompt</th><th>Outcome</th><th>At (UTC)</th></tr>${decided.map(decidedRow).join("") || '<tr><td colspan="5">nothing yet</td></tr>'}</table></div>
+<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Kind</th><th>Prompt</th><th>Outcome</th><th>At (UTC)</th></tr></thead><tbody>${decided.map(decidedRow).join("") || '<tr><td colspan="5">nothing yet</td></tr>'}</tbody></table></div>
 <h2>Settings &amp; reference</h2>
 <details class="section"><summary>Notifications</summary>
 ${pushSection}
@@ -766,13 +738,13 @@ ${trustSection(trust.agents, trust.settings)}
 </details>
 <details class="section"><summary>What each agent can see</summary>
 ${trustDashboardSection(trust.dashboard)}
-</details>` : ""}
-<script>
+</details>` : ""}`,
+    scripts: `<script>
 if ("serviceWorker" in navigator) { navigator.serviceWorker.register("/owner/sw.js", { scope: "/owner/" }).catch(() => {}); }
 </script>
 ${pushScript}
-${TIME_AND_REFRESH_SCRIPT}
-</body></html>`;
+${TIME_AND_REFRESH_SCRIPT}`,
+  });
 }
 
 // --- Owner-port guard (W-3.1, W-3.3) ---
@@ -1116,8 +1088,8 @@ export function registerOwner(
         start_url: "/owner/",
         scope: "/owner/",
         display: "standalone",
-        background_color: "#1e293b",
-        theme_color: "#1e293b",
+        background_color: "#08090a",
+        theme_color: "#08090a",
         icons: [
           { src: "/owner/icon-192.png", sizes: "192x192", type: "image/png" },
           { src: "/owner/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" },
@@ -1237,11 +1209,14 @@ function registerStatusPage(app: FastifyInstance, hub: Hub, store: RelayStore) {
           ...r.capabilities.map((c) => ` <span class="badge" title="${esc(c.detail ?? "")}">${esc(c.name)}</span>`),
         ].join("");
         return (
-          `<div class="agent-card"><span class="dot ${dot.cls}"></span><strong>${esc(r.label)}</strong> ` +
-          `<span class="meta">(${esc(r.agent_id)})</span>${flags}<br>${esc(dot.word)} · wake: ${esc(r.wake_mode)} · ` +
-          `expected every ${r.expected_cadence_minutes ?? "—"} min<br>Last check-in: ${r.last_check_in_at ? timeTag(r.last_check_in_at) : "never"}` +
-          `<details><summary>Tell it now</summary><textarea id="status-tell-${i}" rows="4" readonly style="width:100%">${esc(tellItNowMessage(r.label, w))}</textarea>` +
-          `<p><button type="button" onclick="copyText('status-tell-${i}', this)">Copy message</button></p></details></div>`
+          `<div class="agent-card"><div class="agent-head">${avatar(r.label, r.agent_id)}<div>` +
+          `<div class="agent-name"><strong>${esc(r.label)}</strong></div><div class="agent-id">${esc(r.agent_id)}</div></div></div>` +
+          `<div class="agent-status"><span class="dot ${dot.cls}"></span>${esc(dot.word)}` +
+          `<span class="meta">· wake ${esc(r.wake_mode)} · every ${r.expected_cadence_minutes ?? "—"} min</span></div>` +
+          (flags ? `<div class="agent-flags">${flags}</div>` : "") +
+          `<span class="meta">Last check-in ${r.last_check_in_at ? timeTag(r.last_check_in_at) : "never"}</span>` +
+          `<details><summary>Tell it now</summary><div class="copy-block"><textarea id="status-tell-${i}" rows="4" readonly>${esc(tellItNowMessage(r.label, w))}</textarea>` +
+          `<button type="button" class="small copy-btn" onclick="copyText('status-tell-${i}', this)">Copy</button></div></details></div>`
         );
       })
       .join("");
@@ -1310,52 +1285,47 @@ function registerStatusPage(app: FastifyInstance, hub: Hub, store: RelayStore) {
     const clientRows = data.clients
       .map((c) => `<tr><td>${esc(c.client_name ?? "")}</td><td>${esc(c.client_id)}</td></tr>`)
       .join("");
-    const html = `<!doctype html>
-<html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Relay — status</title>
-<style>body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}table{border-collapse:collapse;width:100%;margin-bottom:2rem}td,th{border:1px solid #ccc;padding:.4rem .6rem;text-align:left}.meta{color:#64748b;font-size:.85rem}
-${SHARED_CSS}
-</style>
-</head><body>
-<h1>Relay — status</h1>
+    const html = pageShell({
+      title: "status",
+      active: "status",
+      protocolVersion: PROTOCOL_VERSION,
+      body: `<div class="page-head"><h1>Status</h1>
+<p class="lede">What your agents are doing, what is waiting on you, and the audit trail behind it.</p></div>
 ${strip}
-<p><a href="/owner/">Owner approvals</a> · <a href="/owner/results">Results inbox</a></p>
 <h2>Needs your attention</h2>
-${approvals.pending.length > 0 ? `<div class="banner"><strong>⏳ ${approvals.pending.length} approval${approvals.pending.length === 1 ? "" : "s"} waiting on you.</strong> <a href="/owner/">Decide on the owner approvals page →</a></div>` : ""}
+${approvals.pending.length > 0 ? `<div class="banner"><span><strong>${approvals.pending.length} approval${approvals.pending.length === 1 ? "" : "s"} waiting on you.</strong></span><a class="btn primary" href="/owner/">Decide now</a></div>` : ""}
 ${attentionBanners(roster, w4Settings, caps)}
 <h3>Pending approvals (${approvals.pending.length})</h3>
-<div class="table-wrap"><table><tr><th>ID</th><th>Agent</th><th>Kind</th><th>Prompt</th><th>Asked</th></tr>${approvalRows || '<tr><td colspan="5">none pending</td></tr>'}</table></div>
-<p>Decide on the <a href="/owner/">owner approvals page</a>.</p>
+<div class="table-wrap"><table><thead><tr><th>ID</th><th>Agent</th><th>Kind</th><th>Prompt</th><th>Asked</th></tr></thead><tbody>${approvalRows || '<tr><td colspan="5">none pending</td></tr>'}</tbody></table></div>
 ${ownerKbAttention(kbProposals)}
-${approvals.pending.length === 0 && attentionCount(approvals.pending, kbProposals) === 0 ? "<p>Nothing waiting on you. 🎉</p>" : ""}
+${approvals.pending.length === 0 && attentionCount(approvals.pending, kbProposals) === 0 ? emptyState("All clear", "Nothing is waiting on a decision from you.") : ""}
 <h2>Agent roster (wake registry)</h2>
-<div>${rosterRows || "none yet"}</div>
+<div class="agent-grid">${rosterRows || emptyState("No agents yet", "Agents appear here after their first check-in.")}</div>
 <h2>Boss lease</h2>
-<p>Holder: <strong>${bossLabel ? esc(bossLabel) : "none (free or expired)"}</strong>${boss.lease_expires_at ? ` — lease expires ${timeTag(boss.lease_expires_at)}` : ""}</p>
-<p>Goal brief: ${boss.goal_brief ? esc(boss.goal_brief) : "<em>none stored</em>"}</p>
+<section class="card"><p>Holder: <strong>${bossLabel ? esc(bossLabel) : "none (free or expired)"}</strong>${boss.lease_expires_at ? ` <span class="meta">— lease expires ${timeTag(boss.lease_expires_at)}</span>` : ""}</p>
+<p class="meta">Goal brief: ${boss.goal_brief ? esc(boss.goal_brief) : "none stored"}</p></section>
 <h2>Tasks by goal</h2>
 ${filterChips}
-${goalView || "<p>none yet</p>"}
+${goalView || emptyState("No tasks yet")}
 <h2>Results posted</h2>
-<p>Finished work with second-agent reviews lives in the <a href="/owner/results">Results inbox</a>; agent control, setup messages and the owner export are on the <a href="/owner/">owner page</a>.</p>
-<div class="table-wrap"><table><tr><th>Agent</th><th>Task</th><th>Summary</th><th>At</th></tr>${resultRows || '<tr><td colspan="4">none yet</td></tr>'}</table></div>
+<p class="meta">Finished work with second-agent reviews lives in the <a href="/owner/results">Results inbox</a>; agent control, setup messages and the owner export are on the <a href="/owner/">owner page</a>.</p>
+<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Task</th><th>Summary</th><th>At</th></tr></thead><tbody>${resultRows || '<tr><td colspan="4">none yet</td></tr>'}</tbody></table></div>
 <h2 id="kb-proposals">Pending KB proposals (${kbProposals.length})</h2>
-<div class="table-wrap"><table><tr><th>ID</th><th>Path</th><th>Kind</th><th>Proposer</th><th>Needs owner approval</th><th>Proposed</th></tr>${kbProposalRows || '<tr><td colspan="6">none pending</td></tr>'}</table></div>
+<div class="table-wrap"><table><thead><tr><th>ID</th><th>Path</th><th>Kind</th><th>Proposer</th><th>Needs owner approval</th><th>Proposed</th></tr></thead><tbody>${kbProposalRows || '<tr><td colspan="6">none pending</td></tr>'}</tbody></table></div>
 <h2>Agents that have checked in</h2>
-<div class="table-wrap"><table><tr><th>Label</th><th>Agent ID</th><th>Last status</th><th>Last check-in</th></tr>${agentRows || '<tr><td colspan="4">none yet</td></tr>'}</table></div>
+<div class="table-wrap"><table><thead><tr><th>Label</th><th>Agent ID</th><th>Last status</th><th>Last check-in</th></tr></thead><tbody>${agentRows || '<tr><td colspan="4">none yet</td></tr>'}</tbody></table></div>
 <details class="section"><summary>Approval rules &amp; budget caps</summary>
 <p>Approval rules: ${rules.length ? esc(rules.map((r) => `#${r.id} ${r.agent_id}/${r.category}${r.enabled ? "" : " (disabled)"}`).join(", ")) : "none"}<br>
 Budget caps: ${caps.length ? esc(caps.map((c) => `${c.agent_id}: tasks ${c.daily_task_cap ?? "∞"}/day, usage ${c.daily_usage_cap ?? "∞"}/day${c.capped ? " — CAPPED" : ""}`).join(", ")) : "none"}<br>
 Set them on the <a href="/owner/">owner page</a>.</p>
 </details>
 <details class="section"><summary>Audit timeline (latest ${auditEvents.length})</summary>
-<div class="table-wrap"><table><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr>${auditRows || '<tr><td colspan="5">none yet</td></tr>'}</table></div>
+<div class="table-wrap"><table><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>${auditRows || '<tr><td colspan="5">none yet</td></tr>'}</tbody></table></div>
 </details>
 <details class="section"><summary>Registered OAuth clients</summary>
-<div class="table-wrap"><table><tr><th>Client name</th><th>Client ID</th></tr>${clientRows || '<tr><td colspan="2">none yet</td></tr>'}</table></div>
-</details>
-<script>
+<div class="table-wrap"><table><thead><tr><th>Client name</th><th>Client ID</th></tr></thead><tbody>${clientRows || '<tr><td colspan="2">none yet</td></tr>'}</tbody></table></div>
+</details>`,
+      scripts: `<script>
 document.querySelectorAll("[data-filter]").forEach((chip) => {
   chip.addEventListener("click", () => {
     document.querySelectorAll("[data-filter]").forEach((c) => c.classList.remove("active"));
@@ -1368,8 +1338,8 @@ document.querySelectorAll("[data-filter]").forEach((chip) => {
 });
 </script>
 ${COPY_SCRIPT}
-${TIME_AND_REFRESH_SCRIPT}
-</body></html>`;
+${TIME_AND_REFRESH_SCRIPT}`,
+    });
     return reply.type("text/html").send(html);
   });
 
