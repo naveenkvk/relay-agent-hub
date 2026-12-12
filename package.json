@@ -9,7 +9,7 @@
     "web-push": "^4.0.0",
     "zod": "^3.25.76"
   },
-  "description": "Relay — personal agent hub. Phase 9: W-6 agent onboarding — database agent registry, preset tiles, guided connect steps, tool-permission enforcement, edit/retire, at protocol 0.10.0.",
+  "description": "Relay \u2014 personal agent hub. Phase 10: W-9 semantic KB search \u2014 local all-MiniLM embeddings, chunked hybrid ranking with trust-filter-before-ranking and keyword fallback, at protocol 0.11.0.",
   "devDependencies": {
     "@types/node": "^24.10.1",
     "@types/pg": "^8.23.1",
@@ -32,5 +32,5 @@
     "db:generate": "drizzle-kit generate"
   },
   "type": "module",
-  "version": "0.10.0"
+  "version": "0.11.0"
 }

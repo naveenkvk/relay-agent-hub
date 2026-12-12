@@ -89,6 +89,12 @@ export async function buildApp(
       done(err as Error, undefined);
     }
   });
+  // Semantic KB search (Phase 10, W-9): lazily embed any document
+  // whose chunks are missing/stale. Non-blocking and best-effort — a
+  // down embedding service just leaves keyword search in charge.
+  if (hub.embeddingsConfigured()) {
+    void hub.backfillEmbeddings().catch((err) => app.log.warn(`kb embedding backfill failed: ${String(err)}`));
+  }
   registerOAuth(app, cfg, store, hub, authGuard);
   registerApi(app, cfg, hub);
 
@@ -107,7 +113,7 @@ export async function buildApp(
   });
   registerOwnerPages(ownerApp, cfg, hub, push, store, authGuard);
 
-  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 9 }));
+  app.get("/healthz", async () => ({ ok: true, service: "relay", slice: 10 }));
   // The owner pages are NOT on this port (W-3.1) — /spike/status and
   // /owner/ live on the owner port. The paths below are informational.
   app.get("/", async () => ({ service: "relay", mcp: "/mcp", status: "/spike/status", owner: "/owner/" }));
