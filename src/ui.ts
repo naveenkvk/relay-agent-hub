@@ -1,9 +1,10 @@
 /**
- * Shared owner-page rendering helpers (Phase 5, W-2): plain-language
- * leads, relative/local times, risk badges, dark mode, agent status
- * dots and auto-refresh — used by both the owner approvals page
- * (/owner/, src/owner.ts) and the status page (/spike/status,
- * src/server.ts) so the two pages read the same way.
+ * Shared owner-page rendering helpers: plain-language leads,
+ * relative/local times, risk badges, agent status dots, auto-refresh —
+ * and the owner UI design system (SHARED_CSS + pageShell) used by every
+ * owner-facing page (/owner/, /owner/agents, /owner/results,
+ * /spike/status, and the OAuth consent screen) so they read as one
+ * product. Design tokens and principles live in docs/DESIGN.md.
  */
 
 export function esc(s: string): string {
@@ -73,50 +74,400 @@ export function agentDot(lastCheckInAt: string | null, stale: boolean, now: Date
   return { cls: "green", word: "online" };
 }
 
-/** CSS shared by both owner pages: layout bits + dark mode (W-2.4). */
+/**
+ * Agent avatar: initials on a muted tint derived deterministically from
+ * the agent id, so each agent keeps its colour across pages and visits.
+ * Tints are desaturated on purpose — identity, not decoration.
+ */
+const AVATAR_TINTS = [
+  ["#e0e7ff", "#3730a3"],
+  ["#dcfce7", "#166534"],
+  ["#fef3c7", "#92400e"],
+  ["#fce7f3", "#9d174d"],
+  ["#e0f2fe", "#075985"],
+  ["#ede9fe", "#5b21b6"],
+  ["#ffedd5", "#9a3412"],
+  ["#ccfbf1", "#115e59"],
+] as const;
+
+export function avatar(label: string, id: string): string {
+  const initials = label
+    .split(/[\s_-]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]!.toUpperCase())
+    .join("") || "?";
+  let hash = 0;
+  for (const ch of id) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  const [bg, fg] = AVATAR_TINTS[hash % AVATAR_TINTS.length];
+  return `<span class="avatar" style="--avatar-bg:${bg};--avatar-fg:${fg}" aria-hidden="true">${esc(initials)}</span>`;
+}
+
+/** A quiet, human empty state. */
+export function emptyState(title: string, hint?: string): string {
+  return `<div class="empty"><p class="empty-title">${esc(title)}</p>${hint ? `<p class="empty-hint">${esc(hint)}</p>` : ""}</div>`;
+}
+
+/**
+ * The owner UI design system. One stylesheet for every owner page:
+ * neutral grays, a single indigo accent, semantic status colours,
+ * hairline borders, light + dark via prefers-color-scheme (dark is the
+ * primary treatment, light is equally deliberate). No webfonts, no
+ * external requests — the pages live on the tailnet. See docs/DESIGN.md.
+ */
 export const SHARED_CSS = `
-.badge{display:inline-block;padding:.05rem .45rem;border-radius:1rem;font-size:.78rem;border:1px solid #94a3b8}
-.badge.risk{background:#fef3c7;color:#92400e;border-color:#f59e0b;font-weight:600}
-.dot{display:inline-block;width:.65rem;height:.65rem;border-radius:50%;margin-right:.4rem}
-.dot.green{background:#22c55e}.dot.amber{background:#f59e0b}.dot.red{background:#ef4444}
-.agent-card{border:1px solid #cbd5e1;border-radius:.6rem;padding:.7rem .9rem;margin:0 .6rem .6rem 0;display:inline-block;min-width:11rem;vertical-align:top}
-.summary-strip{display:flex;flex-wrap:wrap;gap:.6rem;margin:0 0 1.2rem}
-.summary-strip .stat{border:1px solid #cbd5e1;border-radius:.6rem;padding:.6rem .9rem;min-width:9rem}
-.summary-strip .stat .num{font-size:1.35rem;font-weight:700;display:block}
-.chip{padding:.35rem .8rem;border-radius:1rem;border:1px solid #94a3b8;background:#f8fafc;cursor:pointer;font-size:.9rem}
-.chip.active{background:#1e293b;color:#fff}
-details{margin:.4rem 0}summary{cursor:pointer;color:#475569}
-.goal-tree{list-style:none;padding-left:1.1rem}.goal-tree>li{margin:.25rem 0}
-/* Relevance-first owner pages: attention on top, reference material
-   (settings, trust, audit) collapsed at the bottom. */
-.summary-strip .stat.attention{border-color:#f59e0b;background:#fffbeb}
-.summary-strip .stat.attention .num{color:#92400e}
-.banner{border:1px solid #f59e0b;background:#fffbeb;border-radius:.6rem;padding:.8rem 1rem;margin:0 0 1rem}
-.banner.danger{border-color:#dc2626;background:#fef2f2}
-details.section{border:1px solid #cbd5e1;border-radius:.6rem;padding:.7rem 1rem;margin:0 0 .8rem}
-details.section>summary{font-weight:600;font-size:1.05rem;color:inherit}
-.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
-@media (max-width:40rem){
-  .agent-card{display:block;margin-right:0;min-width:0}
-  .summary-strip .stat{flex:1 1 40%;min-width:0}
+:root{
+  color-scheme:light;
+  --bg:#f7f8f8; --surface:#ffffff; --surface-2:#f2f3f4; --surface-3:#eceef0;
+  --border:#e3e5e8; --border-strong:#d2d6db;
+  --text:#1c1e21; --text-2:#5f656d; --text-3:#8a8f98;
+  --accent:#5e6ad2; --accent-hover:#4c58c4; --accent-soft:#eef0fc;
+  --green:#1a7f4b; --green-bg:#e7f6ee;
+  --amber:#9a6700; --amber-bg:#fdf3e0; --amber-border:#ecd9ac;
+  --red:#c62f3b; --red-bg:#fdeeee; --red-border:#f3c2c6;
+  --shadow:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.04);
+  --shadow-pop:0 4px 16px rgba(16,24,40,.10);
+  --radius:10px; --radius-sm:7px;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
 }
 @media (prefers-color-scheme: dark){
-  body{background:#0f172a;color:#e2e8f0}
-  .card,.agent-card,.summary-strip .stat,details.section{border-color:#334155;background:#1e293b}
-  .summary-strip .stat.attention{border-color:#b45309;background:#451a03}
-  .summary-strip .stat.attention .num{color:#fcd34d}
-  .banner{border-color:#b45309;background:#451a03}
-  .banner.danger{border-color:#dc2626;background:#450a0a}
-  pre{background:#0f172a;color:#e2e8f0}
-  button,.chip{background:#1e293b;color:#e2e8f0;border-color:#475569}
-  button.approve{background:#16a34a;color:#fff;border-color:#16a34a}
-  button.deny{background:#dc2626;color:#fff;border-color:#dc2626}
-  .chip.active{background:#e2e8f0;color:#0f172a}
-  td,th{border-color:#334155}
-  .badge.risk{background:#451a03;color:#fcd34d;border-color:#b45309}
-  summary{color:#94a3b8}
-  a{color:#7dd3fc}
-}`;
+  :root{
+    color-scheme:dark;
+    --bg:#08090a; --surface:#101112; --surface-2:#17181a; --surface-3:#1e1f21;
+    --border:rgba(255,255,255,.08); --border-strong:rgba(255,255,255,.14);
+    --text:#f2f3f4; --text-2:#a8adb5; --text-3:#6e747d;
+    --accent:#7c86e0; --accent-hover:#8f98e8; --accent-soft:rgba(94,106,210,.16);
+    --green:#4cc38a; --green-bg:rgba(46,160,90,.13);
+    --amber:#e5b45a; --amber-bg:rgba(214,158,46,.12); --amber-border:rgba(214,158,46,.35);
+    --red:#f0767f; --red-bg:rgba(220,70,80,.12); --red-border:rgba(220,70,80,.35);
+    --shadow:0 1px 2px rgba(0,0,0,.35);
+    --shadow-pop:0 8px 28px rgba(0,0,0,.5);
+  }
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{
+  margin:0;background:var(--bg);color:var(--text);
+  font-family:var(--font);font-size:15px;line-height:1.55;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+  font-feature-settings:"cv11","ss01";
+}
+::selection{background:var(--accent);color:#fff}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline;text-underline-offset:3px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+code{font-family:var(--mono);font-size:.86em;background:var(--surface-2);border:1px solid var(--border);border-radius:5px;padding:.08em .35em}
+time{font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* --- Shell: sticky header, wordmark, nav --- */
+.topbar{
+  position:sticky;top:0;z-index:20;
+  background:color-mix(in srgb,var(--bg) 82%,transparent);
+  backdrop-filter:saturate(1.4) blur(12px);-webkit-backdrop-filter:saturate(1.4) blur(12px);
+  border-bottom:1px solid var(--border);
+}
+.topbar-inner{max-width:64rem;margin:0 auto;padding:0 1.25rem;height:52px;display:flex;align-items:center;gap:1.5rem}
+.wordmark{display:flex;align-items:center;gap:.55rem;color:var(--text);font-weight:600;font-size:.95rem;letter-spacing:-.01em}
+.wordmark:hover{text-decoration:none}
+.wordmark .mark{
+  width:22px;height:22px;border-radius:6px;flex:none;
+  background:linear-gradient(140deg,#6d78e0,#4c58c4);
+  color:#fff;display:grid;place-items:center;font-size:12px;font-weight:700;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.25),var(--shadow);
+}
+.topnav{display:flex;gap:.25rem;margin-left:.25rem}
+.topnav a{
+  color:var(--text-2);font-size:.9rem;font-weight:500;
+  padding:.32rem .65rem;border-radius:6px;line-height:1.3;
+}
+.topnav a:hover{background:var(--surface-2);color:var(--text);text-decoration:none}
+.topnav a.active{background:var(--surface-2);color:var(--text)}
+.topbar .spacer{flex:1}
+.protocol-pill{
+  font-family:var(--mono);font-size:.72rem;color:var(--text-3);
+  border:1px solid var(--border);border-radius:999px;padding:.18rem .55rem;white-space:nowrap;
+}
+.page{max-width:64rem;margin:0 auto;padding:2rem 1.25rem 4rem}
+.page.narrow{max-width:46rem}
+.page-head{margin:0 0 1.5rem}
+.page-head h1{margin:0}
+.page-head .lede{margin:.4rem 0 0;color:var(--text-2);max-width:38rem}
+
+/* --- Type --- */
+h1{font-size:1.55rem;font-weight:650;letter-spacing:-.022em;line-height:1.2;margin:0 0 1rem}
+h2{font-size:1.02rem;font-weight:600;letter-spacing:-.012em;margin:2.2rem 0 .8rem}
+h3{font-size:.95rem;font-weight:600;letter-spacing:-.008em;margin:.2rem 0 .5rem}
+p{margin:.5rem 0}
+.meta{color:var(--text-3);font-size:.83rem}
+.context{white-space:pre-wrap;color:var(--text-2)}
+.label{font-size:.8rem;font-weight:600;color:var(--text-2);margin:1rem 0 .35rem}
+.eyebrow{font-size:.72rem;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--text-3)}
+
+/* --- Surfaces --- */
+.card{
+  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+  padding:1.1rem 1.2rem;margin:0 0 .9rem;box-shadow:var(--shadow);
+}
+.card h3:first-child{margin-top:0}
+.empty{
+  border:1px dashed var(--border-strong);border-radius:var(--radius);
+  padding:1.6rem 1.2rem;text-align:center;margin:0 0 .9rem;background:var(--surface);
+}
+.empty-title{margin:0;font-weight:550;color:var(--text-2)}
+.empty-hint{margin:.3rem 0 0;color:var(--text-3);font-size:.88rem}
+.banner{
+  border:1px solid var(--amber-border);background:var(--amber-bg);color:var(--text);
+  border-radius:var(--radius);padding:.85rem 1.05rem;margin:0 0 .9rem;
+  display:flex;align-items:center;gap:1rem;flex-wrap:wrap;
+}
+.banner.danger{border-color:var(--red-border);background:var(--red-bg)}
+.banner form{margin-left:auto}
+
+/* --- Summary strip --- */
+.summary-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.7rem;margin:0 0 1.4rem}
+.summary-strip .stat{
+  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+  padding:.85rem 1rem;box-shadow:var(--shadow);
+  color:var(--text-3);font-size:.82rem;font-weight:500;
+}
+.summary-strip .stat .num{
+  display:block;font-size:1.6rem;font-weight:650;letter-spacing:-.02em;
+  color:var(--text);font-variant-numeric:tabular-nums;line-height:1.15;margin-bottom:.1rem;
+}
+.summary-strip .stat.attention{border-color:var(--amber-border);background:var(--amber-bg)}
+.summary-strip .stat.attention .num{color:var(--amber)}
+
+/* --- Badges, dots, avatars --- */
+.badges{display:inline-flex;flex-wrap:wrap;gap:.3rem;vertical-align:middle}
+.badge{
+  display:inline-flex;align-items:center;gap:.35rem;
+  padding:.12rem .55rem;border-radius:999px;font-size:.75rem;font-weight:550;
+  border:1px solid var(--border);background:var(--surface-2);color:var(--text-2);
+  font-variant-numeric:tabular-nums;white-space:nowrap;
+}
+.badge.risk{background:var(--amber-bg);color:var(--amber);border-color:var(--amber-border)}
+.badge.ok{background:var(--green-bg);color:var(--green);border-color:transparent}
+.badge.bad{background:var(--red-bg);color:var(--red);border-color:var(--red-border)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
+.dot.green{background:#2ea05a;box-shadow:0 0 0 3px var(--green-bg)}
+.dot.amber{background:#d69e2e;box-shadow:0 0 0 3px var(--amber-bg)}
+.dot.red{background:#dc4650;box-shadow:0 0 0 3px var(--red-bg)}
+.avatar{
+  display:inline-grid;place-items:center;width:30px;height:30px;border-radius:50%;flex:none;
+  background:var(--avatar-bg);color:var(--avatar-fg);
+  font-size:.72rem;font-weight:650;letter-spacing:.01em;user-select:none;
+}
+@media (prefers-color-scheme: dark){.avatar{filter:saturate(.55) brightness(.82)}}
+
+/* --- Agent cards --- */
+.agent-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(17.5rem,1fr));gap:.8rem;margin:0 0 .5rem}
+.agent-card{
+  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+  padding:1rem 1.1rem;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:.55rem;
+}
+.agent-card .agent-head{display:flex;align-items:center;gap:.65rem}
+.agent-card .agent-name{font-weight:600;letter-spacing:-.01em;line-height:1.25}
+.agent-card .agent-id{color:var(--text-3);font-size:.8rem;font-family:var(--mono)}
+.agent-card .agent-status{display:flex;align-items:center;gap:.45rem;color:var(--text-2);font-size:.86rem}
+.agent-card .agent-flags{display:flex;flex-wrap:wrap;gap:.3rem}
+.agent-card .agent-actions{display:flex;gap:.45rem;flex-wrap:wrap;margin-top:auto;padding-top:.35rem}
+.agent-card details{margin:0}
+
+/* --- Buttons & chips --- */
+button,.btn{
+  appearance:none;font-family:inherit;font-size:.9rem;font-weight:550;line-height:1.3;
+  padding:.48rem .95rem;border-radius:var(--radius-sm);
+  border:1px solid var(--border-strong);background:var(--surface);color:var(--text);
+  cursor:pointer;box-shadow:var(--shadow);
+  transition:background .12s ease,border-color .12s ease,transform .05s ease;
+  display:inline-flex;align-items:center;gap:.4rem;text-decoration:none;
+}
+button:hover,.btn:hover{background:var(--surface-2);text-decoration:none}
+button:active,.btn:active{transform:translateY(1px)}
+button.primary,.btn.primary,button.approve{background:var(--accent);border-color:transparent;color:#fff}
+button.primary:hover,.btn.primary:hover,button.approve:hover{background:var(--accent-hover)}
+button.danger,button.deny{background:var(--surface);border-color:var(--red-border);color:var(--red)}
+button.danger:hover,button.deny:hover{background:var(--red-bg)}
+button.ghost,.btn.ghost{border-color:transparent;background:transparent;box-shadow:none;color:var(--text-2)}
+button.ghost:hover,.btn.ghost:hover{background:var(--surface-2);color:var(--text)}
+button.small,.btn.small{padding:.32rem .7rem;font-size:.84rem}
+.btn-row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin:.8rem 0}
+.chip{
+  padding:.34rem .8rem;border-radius:999px;border:1px solid var(--border);
+  background:var(--surface);color:var(--text-2);cursor:pointer;font-size:.86rem;font-weight:500;box-shadow:none;
+}
+.chip:hover{background:var(--surface-2);color:var(--text)}
+.chip.active{background:var(--text);color:var(--bg);border-color:var(--text)}
+
+/* --- Forms --- */
+label{display:block;margin:.85rem 0 .3rem;font-size:.88rem;font-weight:550;color:var(--text-2)}
+label .hint{font-weight:400;color:var(--text-3)}
+input[type=text],input[type=password],select,textarea{
+  width:100%;padding:.55rem .7rem;margin:.3rem 0 0;box-sizing:border-box;
+  font-family:inherit;font-size:.94rem;color:var(--text);
+  background:var(--surface);border:1px solid var(--border-strong);border-radius:var(--radius-sm);
+  transition:border-color .12s ease,box-shadow .12s ease;
+}
+input[type=text]:focus,input[type=password]:focus,select:focus,textarea:focus{
+  outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);
+}
+textarea{font-family:var(--mono);font-size:.82rem;line-height:1.5;resize:vertical}
+textarea[readonly]{background:var(--surface-2);color:var(--text-2)}
+.opt{display:inline-flex;align-items:center;gap:.45rem;padding:.3rem .9rem .3rem 0;font-weight:450;color:var(--text);cursor:pointer}
+.opt input{accent-color:var(--accent);width:16px;height:16px;margin:0;flex:none}
+fieldset{border:1px solid var(--border);border-radius:var(--radius);padding:.6rem 1rem 1rem;margin:1rem 0}
+legend{font-size:.85rem;font-weight:600;color:var(--text-2);padding:0 .4rem}
+
+/* --- Code / setup blocks --- */
+pre{
+  white-space:pre-wrap;word-break:break-word;
+  background:var(--surface-2);border:1px solid var(--border);border-radius:var(--radius-sm);
+  padding:.75rem .9rem;font-family:var(--mono);font-size:.82rem;line-height:1.55;color:var(--text-2);
+  margin:.4rem 0;
+}
+.copy-block{position:relative}
+.copy-block textarea{padding-right:5.5rem}
+.copy-block .copy-btn{position:absolute;top:.55rem;right:.55rem}
+
+/* --- Tables --- */
+.table-wrap{
+  overflow-x:auto;-webkit-overflow-scrolling:touch;
+  border:1px solid var(--border);border-radius:var(--radius);
+  background:var(--surface);box-shadow:var(--shadow);margin:0 0 1rem;
+}
+table{border-collapse:collapse;width:100%;font-size:.9rem}
+th{
+  text-align:left;font-size:.74rem;font-weight:600;letter-spacing:.05em;text-transform:uppercase;
+  color:var(--text-3);padding:.6rem .85rem;border-bottom:1px solid var(--border);
+  background:var(--surface-2);white-space:nowrap;
+}
+td{padding:.6rem .85rem;border-bottom:1px solid var(--border);vertical-align:top}
+tbody tr:last-child td,tr:last-child td{border-bottom:none}
+tbody tr{transition:background .1s ease}
+tbody tr:hover{background:var(--surface-2)}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+tr.status-pending td:first-child{box-shadow:inset 3px 0 0 #d69e2e}
+tr.status-retired{opacity:.55}
+
+/* --- Collapsible sections --- */
+details{margin:.5rem 0}
+summary{cursor:pointer;color:var(--text-2);font-size:.9rem;font-weight:550;list-style:none;display:flex;align-items:center;gap:.45rem}
+summary::-webkit-details-marker{display:none}
+summary::before{
+  content:"";width:7px;height:7px;flex:none;
+  border-right:1.6px solid var(--text-3);border-bottom:1.6px solid var(--text-3);
+  transform:rotate(-45deg);transition:transform .15s ease;margin-left:.15rem;
+}
+details[open]>summary::before{transform:rotate(45deg)}
+summary:hover{color:var(--text)}
+details.section{
+  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+  padding:.95rem 1.15rem;margin:0 0 .7rem;box-shadow:var(--shadow);
+}
+details.section>summary{font-size:.98rem;font-weight:600;color:var(--text);letter-spacing:-.01em}
+details.section[open]>summary{margin-bottom:.6rem}
+
+/* --- Tiles (agent onboarding) --- */
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(13.5rem,1fr));gap:.8rem;margin:0 0 1.4rem}
+.tile{
+  display:flex;flex-direction:column;gap:.3rem;
+  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+  padding:1rem 1.05rem;text-decoration:none;color:inherit;box-shadow:var(--shadow);
+  transition:border-color .12s ease,transform .12s ease,box-shadow .12s ease;
+}
+.tile:hover{border-color:var(--border-strong);transform:translateY(-1px);box-shadow:var(--shadow-pop);text-decoration:none}
+.tile strong{font-size:.98rem;font-weight:600;letter-spacing:-.01em}
+.tile .tile-meta{margin-top:auto;padding-top:.5rem;display:flex;flex-wrap:wrap;gap:.3rem}
+.status-pending{border-color:var(--amber-border)!important}
+.status-active{border-color:transparent}
+.status-retired{opacity:.65}
+
+/* --- Goal tree / misc --- */
+.goal-tree{list-style:none;padding-left:1.15rem;margin:.3rem 0;border-left:1px solid var(--border)}
+.goal-tree>li{margin:.35rem 0}
+.goal-tree>li::marker{color:var(--text-3)}
+ul.plain{list-style:none;padding:0;margin:.4rem 0}
+ul.plain li{padding:.45rem 0;border-bottom:1px solid var(--border)}
+ul.plain li:last-child{border-bottom:none}
+ol.steps{padding-left:1.3rem;margin:.4rem 0}
+ol.steps li{margin:.45rem 0;color:var(--text-2)}
+ol.steps li::marker{color:var(--text-3);font-variant-numeric:tabular-nums}
+hr.sep{border:none;border-top:1px solid var(--border);margin:1.6rem 0}
+.footer{margin-top:3rem;padding-top:1rem;border-top:1px solid var(--border);color:var(--text-3);font-size:.82rem}
+
+/* --- Phone --- */
+@media (max-width:40rem){
+  .page{padding:1.4rem 1rem 3rem}
+  .topbar-inner{padding:0 1rem;gap:.9rem}
+  .topnav{overflow-x:auto;scrollbar-width:none}
+  .topnav::-webkit-scrollbar{display:none}
+  .protocol-pill{display:none}
+  .summary-strip{grid-template-columns:1fr 1fr}
+  .agent-grid{grid-template-columns:1fr}
+  h1{font-size:1.35rem}
+  button,.btn{min-height:40px}
+}
+@media (prefers-reduced-motion: reduce){
+  *{transition:none!important}
+}
+`;
+
+export type OwnerNav = "approvals" | "agents" | "results" | "status" | null;
+
+const NAV_ITEMS: { key: Exclude<OwnerNav, null>; label: string; href: string }[] = [
+  { key: "approvals", label: "Approvals", href: "/owner/" },
+  { key: "agents", label: "Agents", href: "/owner/agents" },
+  { key: "results", label: "Results", href: "/owner/results" },
+  { key: "status", label: "Status", href: "/spike/status" },
+];
+
+/** Inline SVG favicon: the wordmark tile, no extra request. */
+const FAVICON =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6d78e0"/><stop offset="1" stop-color="#4c58c4"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><text x="32" y="44" font-family="-apple-system,sans-serif" font-size="36" font-weight="700" fill="#fff" text-anchor="middle">R</text></svg>`,
+  );
+
+/**
+ * The page shell every owner page shares: head (tokens + SHARED_CSS),
+ * sticky top bar with wordmark and nav, content column, footer.
+ * `headExtra` carries page-specific head tags (manifest, refresh meta);
+ * `scripts` are appended before </body>.
+ */
+export function pageShell(args: {
+  title: string;
+  active: OwnerNav;
+  protocolVersion?: string;
+  narrow?: boolean;
+  headExtra?: string;
+  body: string;
+  scripts?: string;
+}): string {
+  const nav = NAV_ITEMS.map(
+    (n) => `<a href="${n.href}"${n.key === args.active ? ' class="active" aria-current="page"' : ""}>${n.label}</a>`,
+  ).join("");
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay — ${esc(args.title)}</title>
+<link rel="icon" href="${FAVICON}">
+<meta name="color-scheme" content="light dark">
+${args.headExtra ?? ""}
+<style>${SHARED_CSS}</style></head><body>
+<header class="topbar"><div class="topbar-inner">
+<a class="wordmark" href="/owner/"><span class="mark" aria-hidden="true">R</span>Relay</a>
+<nav class="topnav" aria-label="Owner pages">${nav}</nav>
+<span class="spacer"></span>
+${args.protocolVersion ? `<span class="protocol-pill" title="Relay protocol version">protocol ${esc(args.protocolVersion)}</span>` : ""}
+</div></header>
+<main class="page${args.narrow ? " narrow" : ""}">
+${args.body}
+<p class="footer">Relay owner console · tailnet only</p>
+</main>
+${args.scripts ?? ""}
+</body></html>`;
+}
 
 /**
  * Client script shared by both owner pages (W-2.2 + W-2.9): re-render
@@ -147,4 +498,16 @@ setInterval(() => {
   const detailsOpen = document.querySelector("details[open]");
   if (!typing && !detailsOpen) location.reload();
 }, 10000);
+</script>`;
+
+/** Copy-to-clipboard helper for setup messages and tokens. */
+export const COPY_SCRIPT = `<script>
+function copyText(id, btn) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const done = () => { if (btn) { const t = btn.textContent; btn.textContent = "Copied"; setTimeout(() => { btn.textContent = t; }, 1500); } };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(el.value).then(done).catch(() => { el.select(); document.execCommand("copy"); done(); });
+  } else { el.select(); document.execCommand("copy"); done(); }
+}
 </script>`;

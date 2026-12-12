@@ -3,7 +3,7 @@ import type { RelayConfig } from "./config.js";
 import { Hub, HubError, PROTOCOL_VERSION, type RegistryAgentView } from "./hub.js";
 import { AGENT_PRESETS, AGENT_ROLES, ALL_TOOLS, presetFor, type AgentPreset } from "./agent-presets.js";
 import { setupMessageFor, setupMessageForRegistry } from "./setup-messages.js";
-import { SHARED_CSS, TIME_AND_REFRESH_SCRIPT, esc, timeTag } from "./ui.js";
+import { COPY_SCRIPT, TIME_AND_REFRESH_SCRIPT, avatar, emptyState, esc, pageShell, timeTag } from "./ui.js";
 
 /**
  * Agent onboarding page (Phase 9, W-6.2/W-6.4/W-6.6/W-6.7).
@@ -19,59 +19,25 @@ import { SHARED_CSS, TIME_AND_REFRESH_SCRIPT, esc, timeTag } from "./ui.js";
  * retire / reactivate live on the same page.
  */
 
-const PAGE_CSS = `
-body{font-family:system-ui,sans-serif;max-width:52rem;margin:1rem auto;padding:0 1rem;color:#0f172a}
-h1{font-size:1.4rem} h3{margin:.2rem 0}
-.card{border:1px solid #cbd5e1;border-radius:.6rem;padding:1rem;margin:0 0 1rem}
-.meta{color:#64748b;font-size:.85rem}
-.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(13rem,1fr));gap:.7rem;margin:0 0 1.2rem}
-.tile{display:block;border:1px solid #cbd5e1;border-radius:.6rem;padding:.9rem;text-decoration:none;color:inherit}
-.tile:hover{border-color:#64748b}
-.tile strong{font-size:1.05rem}
-input[type=text],select,textarea{width:100%;padding:.5rem;margin:.3rem 0;box-sizing:border-box}
-label{display:block;margin:.6rem 0 .2rem}
-.opt{display:inline-block;padding:.2rem .7rem .2rem 0}
-button{padding:.6rem 1.1rem;border-radius:.5rem;border:1px solid #94a3b8;background:#f8fafc;font-size:1rem}
-button.approve{background:#16a34a;color:#fff;border-color:#16a34a}
-button.deny{background:#dc2626;color:#fff;border-color:#dc2626}
-table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding:.35rem .5rem;text-align:left;font-size:.9rem;vertical-align:top}
-.status-pending{background:#fef9c3}.status-active{background:#dcfce7}.status-retired{background:#fee2e2}
-pre{white-space:pre-wrap;word-break:break-word;background:#f1f5f9;border-radius:.4rem;padding:.6rem;font-size:.85rem}
-`;
-
-const COPY_SCRIPT = `<script>
-function copyText(id, btn) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  const done = () => { if (btn) { const t = btn.textContent; btn.textContent = "Copied"; setTimeout(() => { btn.textContent = t; }, 1500); } };
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(el.value).then(done).catch(() => { el.select(); document.execCommand("copy"); done(); });
-  } else { el.select(); document.execCommand("copy"); done(); }
-}
-</script>`;
-
 function page(title: string, body: string, refreshSeconds?: number): string {
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-${refreshSeconds ? `<meta http-equiv="refresh" content="${refreshSeconds}">` : ""}
-<title>Relay — ${esc(title)}</title>
-<style>${PAGE_CSS}${SHARED_CSS}</style></head><body>
-<p><a href="/owner/">Approvals &amp; agent control</a> · <a href="/owner/agents">Agents</a> · <a href="/spike/status">Status page</a></p>
-${body}
-${COPY_SCRIPT}
-${TIME_AND_REFRESH_SCRIPT}
-</body></html>`;
+  return pageShell({
+    title,
+    active: "agents",
+    protocolVersion: PROTOCOL_VERSION,
+    headExtra: refreshSeconds ? `<meta http-equiv="refresh" content="${refreshSeconds}">` : "",
+    body,
+    scripts: COPY_SCRIPT + TIME_AND_REFRESH_SCRIPT,
+  });
 }
 
 function statusBadge(a: RegistryAgentView): string {
   if (a.registry_status === "active") {
-    return `<span class="badge">● active${a.first_checkin_at ? ` — first check-in ${timeTag(a.first_checkin_at)}` : ""}</span>`;
+    return `<span class="badge ok"><span class="dot green"></span>active</span>${a.first_checkin_at ? ` <span class="meta">first check-in ${timeTag(a.first_checkin_at)}</span>` : ""}`;
   }
   if (a.registry_status === "pending") {
-    return `<span class="badge risk">● pending — waiting for first check-in</span>`;
+    return `<span class="badge risk"><span class="dot amber"></span>pending — waiting for first check-in</span>`;
   }
-  return `<span class="badge risk">● retired${a.retired_at ? ` ${timeTag(a.retired_at)}` : ""}</span>`;
+  return `<span class="badge bad"><span class="dot red"></span>retired</span>${a.retired_at ? ` <span class="meta">${timeTag(a.retired_at)}</span>` : ""}`;
 }
 
 function toolCheckboxes(selected: string[] | null, name = "tool_permissions"): string {
@@ -107,7 +73,7 @@ function agentFieldsForm(args: {
     `<select name="${name}">${options
       .map((o) => `<option value="${esc(o)}"${o === current ? " selected" : ""}>${esc(o)}</option>`)
       .join("")}</select>`;
-  return `${args.error ? `<section class="card"><p><strong>Could not save:</strong> ${esc(args.error)}</p></section>` : ""}
+  return `${args.error ? `<div class="banner danger"><span><strong>Could not save:</strong> ${esc(args.error)}</span></div>` : ""}
 <form method="post" action="${esc(args.action)}">
 ${p ? `<input type="hidden" name="preset" value="${esc(p.type)}">` : ""}
 ${
@@ -130,16 +96,17 @@ ${
 <label>Tool permissions (check_in is always allowed)</label>
 <div>${toolCheckboxes(v.tools)}</div>
 <label class="opt"><input type="checkbox" name="unrestricted_tools" value="1"${v.tools === null ? " checked" : ""}> Unrestricted (every tool — pre-registry behavior)</label>
-<p><button type="submit" class="approve">${esc(args.submitLabel)}</button></p>
+<div class="btn-row"><button type="submit" class="primary">${esc(args.submitLabel)}</button></div>
 </form>`;
 }
 
 function renderAgentsPage(agents: RegistryAgentView[], msg: string | null): string {
   const tiles = AGENT_PRESETS.map(
     (p) =>
-      `<a class="tile" href="/owner/agents/new?preset=${esc(p.type)}"><strong>${esc(p.tileLabel)}</strong><br>` +
-      `<span class="meta">${esc(p.blurb)}</span><br>` +
-      `<span class="meta">${esc(p.transport)} · ${esc(p.authMethod)} · tier ${p.trustTier} · ${esc(p.role)}</span></a>`,
+      `<a class="tile" href="/owner/agents/new?preset=${esc(p.type)}">` +
+      `<span class="agent-head" style="display:flex;align-items:center;gap:.65rem">${avatar(p.tileLabel, p.type)}<strong>${esc(p.tileLabel)}</strong></span>` +
+      `<span class="meta">${esc(p.blurb)}</span>` +
+      `<span class="tile-meta"><span class="badge">${esc(p.transport)}</span><span class="badge">${esc(p.authMethod)}</span><span class="badge">tier ${p.trustTier}</span><span class="badge">${esc(p.role)}</span></span></a>`,
   ).join("");
   const rows = agents
     .map((a) => {
@@ -154,12 +121,12 @@ function renderAgentsPage(agents: RegistryAgentView[], msg: string | null): stri
         : "";
       const actions =
         a.registry_status === "retired"
-          ? `<form method="post" action="/owner/agents/${esc(a.agent_id)}/reactivate"><button type="submit">Reactivate</button></form>`
-          : `<a href="/owner/agents/${esc(a.agent_id)}/connect"><button type="button">Connect steps</button></a>
-<form method="post" action="/owner/agents/${esc(a.agent_id)}/rotate" style="display:inline"><button type="submit">Rotate bearer token</button></form>
-<form method="post" action="/owner/agents/${esc(a.agent_id)}/retire" style="display:inline" onsubmit="return confirm('Retire ${esc(a.label)}? Grants are revoked and its open work returns to the pool.')"><button type="submit" class="deny">Retire</button></form>`;
+          ? `<form method="post" action="/owner/agents/${esc(a.agent_id)}/reactivate"><button class="small" type="submit">Reactivate</button></form>`
+          : `<div class="btn-row" style="margin:0"><a class="btn small" href="/owner/agents/${esc(a.agent_id)}/connect">Connect steps</a>
+<form method="post" action="/owner/agents/${esc(a.agent_id)}/rotate"><button class="small ghost" type="submit">Rotate token</button></form>
+<form method="post" action="/owner/agents/${esc(a.agent_id)}/retire" onsubmit="return confirm('Retire ${esc(a.label)}? Grants are revoked and its open work returns to the pool.')"><button type="submit" class="small deny">Retire</button></form></div>`;
       return `<tr class="status-${esc(a.registry_status)}">
-<td><strong>${esc(a.label)}</strong><br><span class="meta">${esc(a.agent_id)}${a.agent_type ? ` · ${esc(a.agent_type)}` : ""}</span></td>
+<td><span style="display:flex;align-items:center;gap:.6rem">${avatar(a.label, a.agent_id)}<span><strong>${esc(a.label)}</strong><br><span class="meta">${esc(a.agent_id)}${a.agent_type ? ` · ${esc(a.agent_type)}` : ""}</span></span></span></td>
 <td>${statusBadge(a)}<br><span class="meta">${setup}${a.last_check_in_at ? ` · last check-in ${timeTag(a.last_check_in_at)}` : ""}</span>${declined}</td>
 <td><span class="meta">role ${esc(a.role ?? "—")} · tier ${a.trust_tier} · ${esc(a.compartments.join(", "))}<br>
 ${esc(a.transport ?? "—")} · ${esc(a.auth_method ?? "—")}${a.has_bearer_token ? " · token set" : ""}<br>
@@ -172,13 +139,13 @@ tools: ${a.tool_permissions ? esc(a.tool_permissions.join(", ")) : "unrestricted
   const anyPending = agents.some((a) => a.registry_status === "pending");
   return page(
     "agents",
-    `<h1>Relay — agents</h1>
-${msg ? `<section class="card"><p>${esc(msg)}</p></section>` : ""}
-<p class="meta">Adding an agent is an owner task now (W-6): pick a tile, adjust anything, save, then follow the connect steps. New agents start <strong>pending</strong> and turn active at their first check-in${anyPending ? " — this page refreshes while one is pending" : ""}. Untested platforms start read-only at tier 3; widen them here after they prove out.</p>
+    `<div class="page-head"><h1>Agents</h1>
+<p class="lede">Pick a tile, adjust anything, save, then follow the connect steps. New agents start <strong>pending</strong> and turn active at their first check-in${anyPending ? " — this page refreshes while one is pending" : ""}. Untested platforms start read-only at tier 3; widen them here after they prove out.</p></div>
+${msg ? `<div class="banner">${esc(msg)}</div>` : ""}
 <h2>Add an agent</h2>
 <div class="tiles">${tiles}</div>
 <h2>Registry (${agents.length})</h2>
-<table><tr><th>Agent</th><th>Status</th><th>Registry</th><th>Actions</th></tr>${rows || '<tr><td colspan="4">no agents yet</td></tr>'}</table>`,
+<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Status</th><th>Registry</th><th>Actions</th></tr></thead><tbody>${rows || '<tr><td colspan="4">no agents yet</td></tr>'}</tbody></table></div>`,
     anyPending ? 10 : undefined,
   );
 }
@@ -203,16 +170,16 @@ function renderConnectPage(
   const tokenBlock = bearerToken
     ? `<section class="card"><h3>Bearer token — shown once</h3>
 <p class="meta">Copy it now. Relay stores only its hash; if you lose it, rotate to get a new one. Never paste it into a task, result or KB document.</p>
-<textarea id="agent-token" rows="2" readonly style="width:100%">${esc(bearerToken)}</textarea>
-<p><button type="button" onclick="copyText('agent-token', this)">Copy token</button></p></section>`
+<div class="copy-block"><textarea id="agent-token" rows="2" readonly>${esc(bearerToken)}</textarea>
+<button type="button" class="small copy-btn" onclick="copyText('agent-token', this)">Copy</button></div></section>`
     : a.auth_method === "bearer"
       ? `<section class="card"><p class="meta">Bearer token: ${a.has_bearer_token ? "set (shown once at creation; rotate from the agents page if lost)" : "not set — rotate from the agents page to issue one"}.</p></section>`
       : "";
   const urlBlock =
     a.auth_method === "oauth"
       ? `<section class="card"><h3>Relay connector URL</h3>
-<textarea id="connector-url" rows="1" readonly style="width:100%">${esc(connectorUrl)}</textarea>
-<p><button type="button" onclick="copyText('connector-url', this)">Copy connector URL</button></p></section>`
+<div class="copy-block"><textarea id="connector-url" rows="1" readonly>${esc(connectorUrl)}</textarea>
+<button type="button" class="small copy-btn" onclick="copyText('connector-url', this)">Copy</button></div></section>`
       : "";
   const waiting =
     a.registry_status === "pending"
@@ -222,14 +189,14 @@ function renderConnectPage(
         : `<section class="card status-retired"><p><strong>${esc(a.label)} is retired.</strong> Reactivate it from the agents page before connecting.</p></section>`;
   return page(
     `connect ${a.label}`,
-    `<h1>Connect ${esc(a.label)} <span class="meta">(${esc(a.agent_id)})</span></h1>
+    `<div class="page-head"><h1>Connect ${esc(a.label)}</h1><p class="lede"><code>${esc(a.agent_id)}</code> · ${esc(a.role ?? "agent")} · tier ${a.trust_tier}</p></div>
 ${waiting}
 ${tokenBlock}
 ${urlBlock}
-<section class="card"><h3>Steps</h3><ol>${steps}</ol></section>
+<section class="card"><h3>Steps</h3><ol class="steps">${steps}</ol></section>
 <section class="card"><h3>Setup message (protocol ${PROTOCOL_VERSION})</h3>
-<textarea id="setup-msg" rows="16" readonly style="width:100%">${esc(setupMessageForAgent(a))}</textarea>
-<p><button type="button" onclick="copyText('setup-msg', this)">Copy setup message</button></p></section>`,
+<div class="copy-block"><textarea id="setup-msg" rows="16" readonly>${esc(setupMessageForAgent(a))}</textarea>
+<button type="button" class="small copy-btn" onclick="copyText('setup-msg', this)">Copy</button></div></section>`,
     a.registry_status === "pending" ? 10 : undefined,
   );
 }
@@ -270,8 +237,8 @@ export function registerOwnerAgents(app: FastifyInstance, cfg: RelayConfig, hub:
     return reply.type("text/html").send(
       page(
         `add ${preset.tileLabel}`,
-        `<h1>Add agent — ${esc(preset.tileLabel)}</h1>
-<p class="meta">${esc(preset.blurb)} Everything below is pre-filled from the preset and editable. Saving creates a pending registry entry; nothing connects until the agent checks in.</p>
+        `<div class="page-head"><h1>Add agent — ${esc(preset.tileLabel)}</h1>
+<p class="lede">${esc(preset.blurb)} Everything below is pre-filled from the preset and editable. Saving creates a pending registry entry; nothing connects until the agent checks in.</p></div>
 <section class="card">${agentFieldsForm({ action: "/owner/agents", submitLabel: "Save agent", preset })}</section>`,
       ),
     );
@@ -297,7 +264,7 @@ export function registerOwnerAgents(app: FastifyInstance, cfg: RelayConfig, hub:
         .send(
           page(
             `add ${preset.tileLabel}`,
-            `<h1>Add agent — ${esc(preset.tileLabel)}</h1>
+            `<div class="page-head"><h1>Add agent — ${esc(preset.tileLabel)}</h1></div>
 <section class="card">${agentFieldsForm({ action: "/owner/agents", submitLabel: "Save agent", preset, error: message })}</section>`,
           ),
         );
