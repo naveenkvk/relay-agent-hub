@@ -16,7 +16,7 @@ import type { RelayConfig } from "../src/config.js";
  * /owner/ so a waiting decision can't be missed.
  */
 
-const PORT = 34657;
+const PORT = 34677;
 const BASE = `http://127.0.0.1:${PORT}`;
 const OWNER_PORT = PORT + 200;
 const OWNER_BASE = `http://127.0.0.1:${OWNER_PORT}`;
