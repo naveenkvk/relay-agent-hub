@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { bigint, boolean, check, customType, doublePrecision, integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, customType, doublePrecision, index, integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
 
 /**
  * Relay schema (Postgres). Phase 1: agents, check-ins, tasks with leases,
@@ -24,6 +24,10 @@ import { bigint, boolean, check, customType, doublePrecision, integer, jsonb, pg
  * role, compartments, tool permissions, transport, auth method and
  * lifecycle status per agent, seeded with the original four, so adding
  * an agent is an owner task in the UI instead of a code change.
+ * Phase 10 (W-9) adds kb_chunks: embedded document chunks for semantic
+ * KB search, vectors as plain JSONB (no pgvector — the stock
+ * postgres:16-alpine image does not ship it, and in-app cosine is
+ * plenty at personal-KB scale).
  */
 
 export const agents = pgTable("agents", {
@@ -470,4 +474,36 @@ export const bossLease = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [check("boss_lease_singleton", sql`${t.id} = 1`)],
+);
+
+// --- Semantic KB search (Phase 10, W-9) ---
+
+/**
+ * One embedded chunk of a KB document. Documents are chunked because
+ * the local all-MiniLM model truncates at 256 tokens (see
+ * src/embeddings.ts). `docVersion` pins the chunk set to the document
+ * version it was embedded from and `model` to the embedding model, so
+ * a stale set (document updated, or model swapped) is detectable and
+ * re-indexed by the backfill instead of silently ranking old text.
+ * The vector is plain JSONB: no pgvector dependency, no image change;
+ * cosine runs in-app over the caller's visible candidate set only.
+ * Chunk content is stored for snippet generation and is served under
+ * exactly the same visibility predicate as the parent document.
+ */
+export const kbChunks = pgTable(
+  "kb_chunks",
+  {
+    id: serial("id").primaryKey(),
+    documentId: text("document_id").notNull(),
+    docVersion: integer("doc_version").notNull(),
+    chunkIndex: integer("chunk_index").notNull(),
+    content: text("content").notNull(),
+    embedding: jsonb("embedding").$type<number[]>().notNull(),
+    model: text("model").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("kb_chunks_doc_chunk_idx").on(t.documentId, t.chunkIndex),
+    index("kb_chunks_document_idx").on(t.documentId),
+  ],
 );

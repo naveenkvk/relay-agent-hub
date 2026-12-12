@@ -1,3 +1,5 @@
+import type { EmbeddingProvider } from "./embeddings.js";
+
 export interface RelayConfig {
   /** Public HTTPS base URL agents connect to (no trailing slash). */
   publicUrl: string;
@@ -73,6 +75,20 @@ export interface RelayConfig {
    * in relay_settings (key "w4") and wins over this value.
    */
   lowUsageThresholdPct?: number;
+  /**
+   * Semantic KB search (Phase 10, W-9). EMBEDDINGS_URL points at the
+   * local embedding service on the owner's Mac (see
+   * scripts/embeddings-service.py); unset disables semantic search and
+   * kb_search is keyword-only, exactly as before. EMBEDDINGS_MODEL
+   * names the model the service runs — it is stored with every chunk,
+   * so changing it re-indexes the KB. EMBEDDINGS_TIMEOUT_MS bounds one
+   * embed call before search falls back to keyword (default 5000).
+   */
+  embeddingsUrl?: string;
+  embeddingsModel?: string;
+  embeddingsTimeoutMs?: number;
+  /** Test seam: inject a provider directly (never set from the env). */
+  embeddingProvider?: EmbeddingProvider;
 }
 
 export const WAKE_MODES = ["scheduled", "background", "local", "none"] as const;
@@ -157,6 +173,12 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): RelayConfig
     lowUsageThresholdPct: (() => {
       const n = Number(env.LOW_USAGE_THRESHOLD_PCT ?? 20);
       return Number.isFinite(n) && n > 0 && n < 100 ? n : 20;
+    })(),
+    embeddingsUrl: env.EMBEDDINGS_URL || undefined,
+    embeddingsModel: env.EMBEDDINGS_MODEL || undefined,
+    embeddingsTimeoutMs: (() => {
+      const n = Number(env.EMBEDDINGS_TIMEOUT_MS ?? 5000);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 5000;
     })(),
   };
 }

@@ -98,7 +98,7 @@ async function mcpClientAsRegistryAgent(agentId: string): Promise<Client> {
   const transport = new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${access_token}` } },
   });
-  const client = new Client({ name: "phase9-test", version: "0.10.0" });
+  const client = new Client({ name: "phase9-test", version: "0.11.0" });
   await client.connect(transport);
   return client;
 }
@@ -260,18 +260,18 @@ describe("onboarding Wajo/Fo over OAuth (W-6.3–W-6.6)", () => {
       const ci = await call(fo, "check_in", {
         status: "idle",
         setup: {
-          protocol_version: "0.10.0",
+          protocol_version: "0.11.0",
           permissions_accepted: ["check_in", "kb_read", "kb_search"],
           permissions_declined: [],
         },
       });
       expect(ci.isError).toBeFalsy();
-      expect(ci.structured!.protocol_version).toBe("0.10.0");
+      expect(ci.structured!.protocol_version).toBe("0.11.0");
 
       const after = await hub.getRegistryAgent("wajo");
       expect(after!.registry_status).toBe("active");
       expect(after!.first_checkin_at).toBeTruthy();
-      expect(after!.setup_protocol_version).toBe("0.10.0");
+      expect(after!.setup_protocol_version).toBe("0.11.0");
 
       // Read-only preset: reads pass, writes are refused by name.
       const search = await call(fo, "kb_search", { query: "anything" });
@@ -334,7 +334,7 @@ describe("bearer onboarding for a local agent (W-6.3/W-6.4)", () => {
 
     const ci = await restWithToken(token, "/api/check-in", { status: "idle" });
     expect(ci.status).toBe(200);
-    expect(ci.body.protocol_version).toBe("0.10.0");
+    expect(ci.body.protocol_version).toBe("0.11.0");
 
     const write = await restWithToken(token, "/api/tasks", { title: "Nope", instructions: "read-only" });
     expect(write.status).toBe(403);
@@ -435,7 +435,7 @@ describe("edit and retire (W-6.7)", () => {
     expect(reactivated.status).toBe(303);
     expect((await hub.getRegistryAgent("wajo"))!.registry_status).toBe("active");
     const ci = await hub.checkIn({ agentId: "wajo", agentLabel: "Fo" }, { status: "idle" });
-    expect(ci.protocol_version).toBe("0.10.0");
+    expect(ci.protocol_version).toBe("0.11.0");
   });
 
   it("setup message generator carries registry facts", () => {
@@ -452,7 +452,7 @@ describe("edit and retire (W-6.7)", () => {
     expect(text).toContain('your Relay agent id is "grok"');
     expect(text).toContain("trust tier 3");
     expect(text).toContain('"check_in", "kb_read"');
-    expect(text).toContain("protocol 0.10.0");
+    expect(text).toContain("protocol 0.11.0");
     expect(text).not.toMatch(/\{\{|TODO|TBD/);
   });
 });
@@ -515,7 +515,7 @@ describe("upgrade simulation: Phase 8 database → Phase 9", () => {
       expect(byId.get("muse")!.compartments).toEqual(["personal"]);
 
       const ci = await hub.checkIn({ agentId: "muse", agentLabel: "Muse" }, { status: "idle" });
-      expect(ci.protocol_version).toBe("0.10.0");
+      expect(ci.protocol_version).toBe("0.11.0");
     } finally {
       await scratch.end();
     }

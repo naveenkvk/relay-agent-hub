@@ -218,8 +218,8 @@ afterAll(async () => {
   hookServer.close();
 });
 
-describe("tool surface (protocol 0.10.0)", () => {
-  it("exposes list_agents / kb_hygiene as reads and replay_task as a write, at protocol 0.10.0", async () => {
+describe("tool surface (protocol 0.11.0)", () => {
+  it("exposes list_agents / kb_hygiene as reads and replay_task as a write, at protocol 0.11.0", async () => {
     const Muse = await mcpClient((await getTokens("Muse")).access_token);
     try {
       const tools = await Muse.listTools();
@@ -228,9 +228,9 @@ describe("tool surface (protocol 0.10.0)", () => {
       expect(byName.get("kb_hygiene")!.annotations?.readOnlyHint).toBe(true);
       expect(byName.get("replay_task")!.annotations?.readOnlyHint).toBe(false);
       const probe = await call(Muse, "check_in", { status: "idle" });
-      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.10.0");
+      expect((probe.structured as { protocol_version: string }).protocol_version).toBe("0.11.0");
       const health = await (await fetch(`${BASE}/healthz`)).json();
-      expect(health.slice).toBe(9);
+      expect(health.slice).toBe(10);
     } finally {
       await Muse.close();
     }

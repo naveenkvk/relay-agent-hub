@@ -25,6 +25,11 @@ services:
       # Inside Compose, Postgres is the "postgres" service — this overrides
       # any DATABASE_URL in .env (which is for running outside Compose).
       DATABASE_URL: postgres://${POSTGRES_USER:-relay}:${POSTGRES_PASSWORD:-relay}@postgres:5432/${POSTGRES_DB:-relay}
+    # Phase 10 (W-9): lets Relay reach the embedding service running
+    # on the host Mac via host.docker.internal (native on Docker
+    # Desktop; host-gateway makes it work on Linux too).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       # Localhost only — Tailscale Serve/Funnel proxy to it. Do not publish
       # this port on your router or LAN firewall.

@@ -196,3 +196,20 @@ further than reordering: they change what the pages compute and show.
 | W-7.3 | **Stuck-task highlighting** | Tasks claimed too long, or unclaimed past their due time, get flagged on the status page (and counted in the attention area) instead of sitting silently in the goal tree. **Recommended first tranche.** |
 | W-7.4 | **Recurring-jobs view** | Per-agent recurring jobs with cadence, from the Dec 10, 2026 census: Hermes — daily AI news top-5 at 7:00 AM ET, Relay check-in every 30 minutes; Duet/Claude — hourly check-in at :13, ~8:37 AM morning brief, check-ins at 8:07/2:07/8:07, plus 1 paused W-3 watch; Dots — unreported as of Dec 10. Open question: the data source — agents declare their jobs at check-in (stays current, needs a protocol field) versus a static KB doc the owner curates (no protocol change, goes stale). |
 | W-7.5 | **Copy-setup button per agent** | One-tap copy of each agent's current setup message from its card on the owner page. The manual fallback for W-5.3 (setup by fetch): until agents can fetch their own setup, the owner pastes it in one tap instead of opening the settings section. |
+
+## W-9: Semantic KB search
+
+Dec 11, 2026 · Naveen
+
+**Built Dec 12, 2026 in [Phase 10](PHASE10.md) at protocol 0.11.0,
+pending merge/deploy.** (W-8, agent self-knowledge rhythms, lives in
+the agents' own schedules rather than this list.)
+
+`kb_search` was keyword-only: a query had to share vocabulary with
+the document. W-9 adds meaning-based ranking from a small local
+embedding model (all-MiniLM, trialled by Hermes on the 2014 8 GB
+MacBook: on-demand, ~130 MiB, ~31 ms warm queries, 256-token context
+so documents are chunked). Hard rules: $0 (no paid embedding API),
+trust tiers filter *before* ranking so restricted documents never
+leak through scores or stubs, and keyword search keeps working
+exactly as before whenever the embedding service is down.

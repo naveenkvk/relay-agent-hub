@@ -235,8 +235,8 @@ afterAll(async () => {
   wakeServer.close();
 });
 
-describe("tool surface (protocol 0.10.0)", () => {
-  it("check_in speaks 0.10.0, healthz reports slice 9, check_in carries setup/wake inputs", async () => {
+describe("tool surface (protocol 0.11.0)", () => {
+  it("check_in speaks 0.11.0, healthz reports slice 10, check_in carries setup/wake inputs", async () => {
     const muse = await mcpClient("Muse");
     try {
       const tools = await muse.listTools();
@@ -245,9 +245,9 @@ describe("tool surface (protocol 0.10.0)", () => {
       expect(props.setup).toBeTruthy();
       expect(props.wake).toBeTruthy();
       const probe = await call(muse, "check_in", { status: "idle" });
-      expect(probe.structured!.protocol_version).toBe("0.10.0");
+      expect(probe.structured!.protocol_version).toBe("0.11.0");
       const health = (await (await fetch(`${BASE}/healthz`)).json()) as { slice: number };
-      expect(health.slice).toBe(9);
+      expect(health.slice).toBe(10);
     } finally {
       await muse.close();
     }
@@ -567,7 +567,7 @@ describe("W-4.5 setup acknowledgement + generator", () => {
         expect(res.status).toBe(200);
         const text = await res.text();
         expect(text).toBe(setupMessageFor(id));
-        expect(text).toContain("protocol 0.10.0");
+        expect(text).toContain("protocol 0.11.0");
         expect(text).toContain("Setup acknowledgement");
       }
       // No placeholders in any message.
@@ -699,7 +699,7 @@ describe("W-4.8 owner export", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-disposition")).toContain("relay-export-");
     const data = (await res.json()) as any;
-    expect(data.protocol_version).toBe("0.10.0");
+    expect(data.protocol_version).toBe("0.11.0");
     expect(Array.isArray(data.tasks)).toBe(true);
     expect(data.tasks.length).toBeGreaterThan(0);
     expect(Array.isArray(data.kb_documents)).toBe(true);
@@ -778,7 +778,7 @@ describe("upgrade simulation: Phase 6 database → Phase 7", () => {
       // The upgraded database works through the Hub: pause + review + export.
       const hub = new Hub(createDb(scratch), cfg, () => {});
       const ci = await hub.checkIn({ agentId: "muse", agentLabel: "Muse" }, { status: "idle" });
-      expect(ci.protocol_version).toBe("0.10.0");
+      expect(ci.protocol_version).toBe("0.11.0");
       await hub.setAgentPaused("hermes", true);
       const hermesCi = await hub.checkIn({ agentId: "hermes", agentLabel: "Hermes" }, { status: "idle" });
       expect(hermesCi.paused).toBe(true);

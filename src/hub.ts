@@ -6,8 +6,14 @@ import * as s from "./db/schema.js";
 import { newId, newSecret, type AgentIdentity } from "./store.js";
 import { AGENT_ROLES, ALL_TOOLS, presetFor, type AgentPreset } from "./agent-presets.js";
 import { scanFields, secretKindLabel } from "./secrets.js";
+import {
+  chunkDocument,
+  cosineSimilarity,
+  HttpEmbeddingProvider,
+  type EmbeddingProvider,
+} from "./embeddings.js";
 
-export const PROTOCOL_VERSION = "0.10.0";
+export const PROTOCOL_VERSION = "0.11.0";
 
 /** KB paths are namespace/name: lowercase segments, at least one slash. */
 const KB_PATH_RE = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-_.]*)+$/;
@@ -3654,6 +3660,105 @@ export class Hub {
       .map(kbDocToSummary);
   }
 
+
+  // --- Semantic KB search (Phase 10, W-9) ---
+  //
+  // Embeddings come from a local service on the owner's Mac
+  // (EMBEDDINGS_URL); unset or unreachable means kb_search is the exact
+  // keyword search of earlier phases. The trust rule that shapes this
+  // code: the semantic candidate set is filtered through docVisibleTo
+  // BEFORE any cosine is computed, so a restricted document cannot
+  // influence ranking, scores, snippets or stubs for a caller who may
+  // not read it. Routing-hint stubs remain a keyword-only surface.
+
+  private embeddingProviderCache: EmbeddingProvider | null | undefined;
+
+  private embeddingProvider(): EmbeddingProvider | null {
+    if (this.embeddingProviderCache !== undefined) return this.embeddingProviderCache;
+    this.embeddingProviderCache =
+      this.cfg.embeddingProvider ??
+      (this.cfg.embeddingsUrl
+        ? new HttpEmbeddingProvider(
+            this.cfg.embeddingsUrl,
+            this.cfg.embeddingsModel ?? "all-MiniLM-L6-v2",
+            this.cfg.embeddingsTimeoutMs ?? 5_000,
+          )
+        : null);
+    return this.embeddingProviderCache;
+  }
+
+  /** True when semantic search is configured (service may still be down). */
+  embeddingsConfigured(): boolean {
+    return this.embeddingProvider() !== null;
+  }
+
+  /**
+   * (Re-)embed one document's chunks, replacing any previous set.
+   * Best-effort: failures are logged, never thrown into the KB write
+   * path — a down embedding service must not block curation.
+   */
+  async indexKbDocument(doc: { id: string; title: string; body: string; version: number }): Promise<boolean> {
+    const provider = this.embeddingProvider();
+    if (!provider) return false;
+    try {
+      const chunks = chunkDocument(doc.title, doc.body);
+      const vectors = await provider.embed(chunks);
+      await this.db.transaction(async (tx) => {
+        await tx.delete(s.kbChunks).where(eq(s.kbChunks.documentId, doc.id));
+        if (chunks.length > 0) {
+          await tx.insert(s.kbChunks).values(
+            chunks.map((content, i) => ({
+              documentId: doc.id,
+              docVersion: doc.version,
+              chunkIndex: i,
+              content,
+              embedding: vectors[i],
+              model: provider.model,
+            })),
+          );
+        }
+      });
+      return true;
+    } catch (err) {
+      this.log(`kb embedding index failed for ${doc.id}: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  /**
+   * Embed every document whose chunk set is missing, from an older
+   * document version, or from a different model. Run lazily at boot
+   * (non-blocking) and safe to call again — on a home Mac with a
+   * personal-sized KB this is seconds of work, and a down service
+   * just leaves documents for the next boot. Returns counts.
+   */
+  async backfillEmbeddings(): Promise<{ indexed: number; skipped: number; failed: number }> {
+    const provider = this.embeddingProvider();
+    if (!provider) return { indexed: 0, skipped: 0, failed: 0 };
+    const docs = await this.db.select().from(s.kbDocuments).orderBy(asc(s.kbDocuments.path));
+    const chunkRows = await this.db
+      .select({ documentId: s.kbChunks.documentId, docVersion: s.kbChunks.docVersion, model: s.kbChunks.model })
+      .from(s.kbChunks);
+    const current = new Map<string, { docVersion: number; model: string }>();
+    for (const r of chunkRows) current.set(r.documentId, r);
+    let indexed = 0;
+    let skipped = 0;
+    let failed = 0;
+    for (const doc of docs) {
+      const have = current.get(doc.id);
+      if (have && have.docVersion === doc.version && have.model === provider.model) {
+        skipped++;
+        continue;
+      }
+      if (await this.indexKbDocument(doc)) indexed++;
+      else failed++;
+    }
+    if (indexed > 0 || failed > 0) {
+      this.log(`kb embedding backfill: ${indexed} indexed, ${skipped} current, ${failed} failed`);
+    }
+    return { indexed, skipped, failed };
+  }
+
   /**
    * Full-text search over title + body (KB-5, P0), filtered by the
    * caller's visibility (Phase 6, W-1.3). Title terms weigh more than
@@ -3684,7 +3789,7 @@ export class Hub {
       ORDER BY rank DESC, path ASC
       LIMIT ${fetchLimit}
     `);
-    const rows = result.rows as {
+    type Row = {
       id: string;
       path: string;
       title: string;
@@ -3695,30 +3800,112 @@ export class Hub {
       categories: string[];
       snippet: string;
       rank: number | string;
-    }[];
+    };
+    const rows = result.rows as Row[];
+    const docLikeOf = (r: { sensitivity_tier: number; allowed_agents: string[]; compartment: string }) => ({
+      sensitivityTier: r.sensitivity_tier,
+      allowedAgents: r.allowed_agents,
+      compartment: r.compartment,
+    });
+
+    // Semantic half (Phase 10, W-9). Any failure — service unset, down,
+    // slow, malformed — leaves `semantic` null and the search below is
+    // the exact keyword behaviour of earlier phases.
+    const semantic = await this.semanticScores(viewer, query).catch((err) => {
+      this.log(`kb semantic search unavailable, keyword only: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    });
+
+    if (!semantic) {
+      const hits: KbSearchHit[] = [];
+      const serves: { docId: string; path: string; categories: string[] }[] = [];
+      let contexts: { agentId: string; tier: number; compartments: string[] }[] | null = null;
+      for (const r of rows) {
+        if (hits.length >= limit) break;
+        if (this.docVisibleTo(viewer, docLikeOf(r))) {
+          hits.push({
+            path: r.path,
+            title: r.title,
+            snippet: r.snippet,
+            version: r.version,
+            rank: Number(r.rank),
+            sensitivity_tier: r.sensitivity_tier,
+            compartment: r.compartment,
+            categories: r.categories,
+          });
+          serves.push({ docId: r.id, path: r.path, categories: r.categories });
+        } else if (stubsAllowed && viewer.compartments.includes(r.compartment)) {
+          contexts ??= await this.allViewerContexts();
+          hits.push({
+            path: r.path,
+            title: r.title,
+            snippet: "",
+            version: r.version,
+            rank: Number(r.rank),
+            sensitivity_tier: r.sensitivity_tier,
+            compartment: r.compartment,
+            categories: r.categories,
+            restricted: true,
+            visible_to_agent_ids: contexts
+              .filter((c) => this.docVisibleTo(c, docLikeOf(r)))
+              .map((c) => c.agentId),
+          });
+        }
+      }
+      if (serves.length > 0) await this.noteKbServes(agent, serves, "search");
+      return hits;
+    }
+
+    // Hybrid ranking over VISIBLE documents only. `semantic` was scored
+    // after visibility filtering, so nothing restricted can move these
+    // numbers. Score = 0.6 * cosine + 0.4 * squashed ts_rank, so a
+    // meaning-match with no shared keywords still surfaces and an exact
+    // keyword match still wins ties. Stubs stay keyword-only and fill
+    // only the slots visible hits leave, so a restricted document can
+    // neither outrank nor displace a readable one.
+    type Candidate = {
+      row: Row;
+      score: number;
+      snippet: string;
+    };
+    const byId = new Map<string, Candidate>();
+    for (const r of rows) {
+      if (!this.docVisibleTo(viewer, docLikeOf(r))) continue;
+      const kw = Number(r.rank);
+      byId.set(r.id, { row: r, score: 0.4 * (kw / (kw + 1)), snippet: r.snippet });
+    }
+    for (const [docId, s] of semantic) {
+      const existing = byId.get(docId);
+      if (existing) {
+        existing.score += 0.6 * s.score;
+      } else {
+        byId.set(docId, { row: s.row, score: 0.6 * s.score, snippet: s.snippet });
+      }
+    }
+    const ranked = [...byId.values()].sort(
+      (a, b) => b.score - a.score || a.row.path.localeCompare(b.row.path),
+    );
     const hits: KbSearchHit[] = [];
     const serves: { docId: string; path: string; categories: string[] }[] = [];
-    let contexts: { agentId: string; tier: number; compartments: string[] }[] | null = null;
-    for (const r of rows) {
-      if (hits.length >= limit) break;
-      const docLike = {
-        sensitivityTier: r.sensitivity_tier,
-        allowedAgents: r.allowed_agents,
-        compartment: r.compartment,
-      };
-      if (this.docVisibleTo(viewer, docLike)) {
-        hits.push({
-          path: r.path,
-          title: r.title,
-          snippet: r.snippet,
-          version: r.version,
-          rank: Number(r.rank),
-          sensitivity_tier: r.sensitivity_tier,
-          compartment: r.compartment,
-          categories: r.categories,
-        });
-        serves.push({ docId: r.id, path: r.path, categories: r.categories });
-      } else if (stubsAllowed && viewer.compartments.includes(r.compartment)) {
+    for (const c of ranked.slice(0, limit)) {
+      hits.push({
+        path: c.row.path,
+        title: c.row.title,
+        snippet: c.snippet,
+        version: c.row.version,
+        rank: c.score,
+        sensitivity_tier: c.row.sensitivity_tier,
+        compartment: c.row.compartment,
+        categories: c.row.categories,
+      });
+      serves.push({ docId: c.row.id, path: c.row.path, categories: c.row.categories });
+    }
+    if (hits.length < limit && stubsAllowed) {
+      let contexts: { agentId: string; tier: number; compartments: string[] }[] | null = null;
+      for (const r of rows) {
+        if (hits.length >= limit) break;
+        if (this.docVisibleTo(viewer, docLikeOf(r))) continue;
+        if (!viewer.compartments.includes(r.compartment)) continue;
         contexts ??= await this.allViewerContexts();
         hits.push({
           path: r.path,
@@ -3731,13 +3918,104 @@ export class Hub {
           categories: r.categories,
           restricted: true,
           visible_to_agent_ids: contexts
-            .filter((c) => this.docVisibleTo(c, docLike))
+            .filter((c) => this.docVisibleTo(c, docLikeOf(r)))
             .map((c) => c.agentId),
         });
       }
     }
     if (serves.length > 0) await this.noteKbServes(agent, serves, "search");
     return hits;
+  }
+
+  /**
+   * Best-chunk cosine per VISIBLE document for a query, or null when
+   * semantic search is not configured. Visibility is decided from the
+   * parent document's trust fields BEFORE any vector is compared —
+   * restricted chunks are never scored for this caller. Chunks from a
+   * stale document version or a different model are ignored (the
+   * backfill re-indexes them). A floor keeps unrelated documents out:
+   * all-MiniLM cosines for genuinely related text sit well above 0.2,
+   * unrelated text near or below it.
+   */
+  private async semanticScores(
+    viewer: { agentId: string; tier: number; compartments: string[] },
+    query: string,
+  ): Promise<Map<
+    string,
+    {
+      score: number;
+      snippet: string;
+      row: {
+        id: string;
+        path: string;
+        title: string;
+        version: number;
+        sensitivity_tier: number;
+        allowed_agents: string[];
+        compartment: string;
+        categories: string[];
+        snippet: string;
+        rank: number;
+      };
+    }
+  > | null> {
+    const provider = this.embeddingProvider();
+    if (!provider) return null;
+    const [queryVector] = await provider.embed([query]);
+    const chunkRows = await this.db
+      .select({
+        documentId: s.kbChunks.documentId,
+        docVersion: s.kbChunks.docVersion,
+        content: s.kbChunks.content,
+        embedding: s.kbChunks.embedding,
+        model: s.kbChunks.model,
+        path: s.kbDocuments.path,
+        title: s.kbDocuments.title,
+        version: s.kbDocuments.version,
+        sensitivityTier: s.kbDocuments.sensitivityTier,
+        allowedAgents: s.kbDocuments.allowedAgents,
+        compartment: s.kbDocuments.compartment,
+        categories: s.kbDocuments.categories,
+      })
+      .from(s.kbChunks)
+      .innerJoin(s.kbDocuments, eq(s.kbChunks.documentId, s.kbDocuments.id));
+    const best = new Map<string, { score: number; snippet: string; row: never }>();
+    for (const c of chunkRows) {
+      if (c.model !== provider.model || c.docVersion !== c.version) continue;
+      // Filter before ranking: no cosine is computed for a document
+      // this caller may not read.
+      if (
+        !this.docVisibleTo(viewer, {
+          sensitivityTier: c.sensitivityTier,
+          allowedAgents: c.allowedAgents,
+          compartment: c.compartment,
+        })
+      ) {
+        continue;
+      }
+      const score = cosineSimilarity(queryVector, c.embedding);
+      if (score < 0.2) continue;
+      const prev = best.get(c.documentId);
+      if (!prev || score > prev.score) {
+        best.set(c.documentId, {
+          score,
+          snippet: c.content.replace(/\s+/g, " ").trim().slice(0, 280),
+          row: {
+            id: c.documentId,
+            path: c.path,
+            title: c.title,
+            version: c.version,
+            sensitivity_tier: c.sensitivityTier,
+            allowed_agents: c.allowedAgents,
+            compartment: c.compartment,
+            categories: c.categories,
+            snippet: "",
+            rank: 0,
+          } as never,
+        });
+      }
+    }
+    return best as never;
   }
 
   /** Propose a create or update (KB-2). Nothing lands in the KB until the
@@ -3990,6 +4268,15 @@ export class Hub {
     });
     const view = kbProposalToView(applied, resultingVersion);
     this.fireKbWebhook("kb.applied", view);
+    // Semantic index (Phase 10, W-9): re-embed the applied document in
+    // the background. Never blocks or fails the apply — a down
+    // embedding service leaves the doc keyword-searchable and the boot
+    // backfill picks it up later.
+    const [appliedDoc] = await this.db
+      .select()
+      .from(s.kbDocuments)
+      .where(eq(s.kbDocuments.path, proposal.path));
+    if (appliedDoc) void this.indexKbDocument(appliedDoc);
     return view;
   }
 
