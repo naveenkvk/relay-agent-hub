@@ -408,8 +408,15 @@ hr.sep{border:none;border-top:1px solid var(--border);margin:1.6rem 0}
   h1{font-size:1.35rem}
   button,.btn{min-height:40px}
 }
+/* --- Motion layer (GSAP micro-interactions + ambient header) --- */
+.ambient{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0}
+.ambient canvas{width:100%;height:100%;display:block;opacity:.5}
+.page-head{position:relative}
+.page-head>*{position:relative;z-index:1}
+.page-head>.ambient{position:absolute;z-index:0}
 @media (prefers-reduced-motion: reduce){
   *{transition:none!important}
+  .ambient{display:none}
 }
 `;
 
@@ -466,8 +473,86 @@ ${args.body}
 <p class="footer">Relay owner console · tailnet only</p>
 </main>
 ${args.scripts ?? ""}
+<script src="/owner/assets/gsap.min.js" defer></script>
+${MOTION_SCRIPT}
 </body></html>`;
 }
+
+
+/**
+ * Motion layer: GSAP micro-interactions + a subtle ambient canvas in
+ * the page head. Motion communicates state, never decorates data:
+ * staggered card entry, count-up summary numbers, gentle highlight on
+ * attention items. Hard guardrails: prefers-reduced-motion disables
+ * everything, ambient pauses when the tab is hidden, no animation
+ * exceeds 450ms, and the page is fully usable if GSAP fails to load.
+ * No smooth-scroll hijacking (Lenis deliberately not adopted) — ops
+ * lists scroll natively.
+ */
+export const MOTION_SCRIPT = `<script>
+(function () {
+  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reduced) return;
+  function ambient() {
+    var head = document.querySelector(".page-head");
+    if (!head || window.innerWidth < 640) return;
+    var wrap = document.createElement("div");
+    wrap.className = "ambient"; wrap.setAttribute("aria-hidden", "true");
+    var canvas = document.createElement("canvas");
+    wrap.appendChild(canvas); head.prepend(wrap);
+    var ctx = canvas.getContext("2d");
+    var dots = [], raf = null;
+    function size() {
+      canvas.width = head.clientWidth; canvas.height = head.clientHeight;
+      dots = [];
+      var n = Math.min(42, Math.floor(canvas.width / 28));
+      for (var i = 0; i < n; i++) dots.push({
+        x: Math.random() * canvas.width, y: Math.random() * canvas.height,
+        vx: (Math.random() - .5) * .18, vy: (Math.random() - .5) * .18, r: Math.random() * 1.6 + .6
+      });
+    }
+    function frame() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "rgba(124,134,224,.55)";
+      ctx.strokeStyle = "rgba(124,134,224,.14)";
+      for (var i = 0; i < dots.length; i++) {
+        var d = dots[i];
+        d.x += d.vx; d.y += d.vy;
+        if (d.x < 0 || d.x > canvas.width) d.vx *= -1;
+        if (d.y < 0 || d.y > canvas.height) d.vy *= -1;
+        ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, 6.283); ctx.fill();
+        for (var j = i + 1; j < dots.length; j++) {
+          var e = dots[j], dx = d.x - e.x, dy = d.y - e.y;
+          if (dx * dx + dy * dy < 8100) { ctx.beginPath(); ctx.moveTo(d.x, d.y); ctx.lineTo(e.x, e.y); ctx.stroke(); }
+        }
+      }
+      raf = requestAnimationFrame(frame);
+    }
+    size(); frame();
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) { if (raf) cancelAnimationFrame(raf); raf = null; }
+      else if (!raf) frame();
+    });
+    window.addEventListener("resize", size);
+  }
+  function animate() {
+    if (!window.gsap) return;
+    var cards = document.querySelectorAll(".card,.agent-card,.summary-strip .stat,.banner,.empty,details.section");
+    if (cards.length) gsap.from(cards, { y: 10, autoAlpha: 0, duration: .38, stagger: .045, ease: "power2.out", clearProps: "transform,opacity,visibility" });
+    document.querySelectorAll(".summary-strip .num").forEach(function (el) {
+      var target = parseFloat(el.textContent);
+      if (!isFinite(target) || target <= 0) return;
+      var obj = { v: 0 };
+      gsap.to(obj, { v: target, duration: .45, ease: "power1.out", onUpdate: function () { el.textContent = Math.round(obj.v); } });
+    });
+    var attn = document.querySelectorAll(".summary-strip .stat.attention,.banner");
+    if (attn.length) gsap.fromTo(attn, { boxShadow: "0 0 0 0 rgba(214,158,46,.45)" }, { boxShadow: "0 0 0 6px rgba(214,158,46,0)", duration: .45, ease: "power1.out", clearProps: "boxShadow" });
+  }
+  function init() { ambient(); animate(); }
+  if (document.readyState === "complete") init();
+  else window.addEventListener("load", init);
+})();
+</script>`;
 
 /**
  * Client script shared by both owner pages (W-2.2 + W-2.9): re-render
