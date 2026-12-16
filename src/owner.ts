@@ -1,4 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { deflateSync } from "node:zlib";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { RelayConfig } from "./config.js";
@@ -853,6 +855,24 @@ export function registerOwner(
     // The canonical page URL is /owner/ — the service worker's scope.
     // This redirect lives inside the auth guard, so an unauthenticated
     // request still gets a 401, never the redirect.
+    // Self-hosted GSAP for the owner-UI motion layer (no CDN — tailnet
+    // pages make no external requests). Behind the same auth guard.
+    let gsapJs: string | null = null;
+    scope.get("/owner/assets/gsap.min.js", async (_req, reply) => {
+      if (gsapJs === null) {
+        try {
+          const req_ = createRequire(import.meta.url);
+          gsapJs = readFileSync(req_.resolve("gsap/dist/gsap.min.js"), "utf8");
+        } catch {
+          gsapJs = "";
+        }
+      }
+      return reply
+        .type("application/javascript")
+        .header("Cache-Control", "private, max-age=86400")
+        .send(gsapJs);
+    });
+
     scope.get("/owner", async (_req, reply) => {
       return reply.status(303).header("Location", "/owner/").send();
     });
