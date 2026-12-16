@@ -411,6 +411,7 @@ hr.sep{border:none;border-top:1px solid var(--border);margin:1.6rem 0}
 /* --- Motion layer (GSAP micro-interactions + ambient header) --- */
 .ambient{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0}
 .ambient canvas{width:100%;height:100%;display:block;opacity:.5}
+.ambient-pause{position:absolute;top:0;right:0;z-index:2;font-size:.72rem;padding:.2rem .55rem;border-radius:999px;opacity:.75}
 .page-head{position:relative}
 .page-head>*{position:relative;z-index:1}
 .page-head>.ambient{position:absolute;z-index:0}
@@ -500,6 +501,11 @@ export const MOTION_SCRIPT = `<script>
     wrap.className = "ambient"; wrap.setAttribute("aria-hidden", "true");
     var canvas = document.createElement("canvas");
     wrap.appendChild(canvas); head.prepend(wrap);
+    var pauseBtn = document.createElement("button");
+    pauseBtn.type = "button"; pauseBtn.className = "ambient-pause ghost small";
+    pauseBtn.textContent = "Pause background motion";
+    pauseBtn.setAttribute("aria-pressed", "false");
+    head.appendChild(pauseBtn);
     var ctx = canvas.getContext("2d");
     var dots = [], raf = null;
     function size() {
@@ -528,22 +534,42 @@ export const MOTION_SCRIPT = `<script>
       }
       raf = requestAnimationFrame(frame);
     }
-    size(); frame();
+    var userPaused = false;
+    try { userPaused = sessionStorage.getItem("relay-ambient-paused") === "1"; } catch (e) {}
+    function syncPause() {
+      pauseBtn.textContent = userPaused ? "Resume background motion" : "Pause background motion";
+      pauseBtn.setAttribute("aria-pressed", userPaused ? "true" : "false");
+      if (userPaused) { if (raf) cancelAnimationFrame(raf); raf = null; ctx.clearRect(0, 0, canvas.width, canvas.height); }
+      else if (!raf && !document.hidden) frame();
+    }
+    pauseBtn.addEventListener("click", function () {
+      userPaused = !userPaused;
+      try { sessionStorage.setItem("relay-ambient-paused", userPaused ? "1" : "0"); } catch (e) {}
+      syncPause();
+    });
+    size(); syncPause();
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) { if (raf) cancelAnimationFrame(raf); raf = null; }
-      else if (!raf) frame();
+      else if (!raf && !userPaused) frame();
     });
     window.addEventListener("resize", size);
   }
   function animate() {
     if (!window.gsap) return;
+    var seen = false;
+    try { seen = sessionStorage.getItem("relay-motion-seen") === "1"; sessionStorage.setItem("relay-motion-seen", "1"); } catch (e) {}
     var cards = document.querySelectorAll(".card,.agent-card,.summary-strip .stat,.banner,.empty,details.section");
-    if (cards.length) gsap.from(cards, { y: 10, autoAlpha: 0, duration: .38, stagger: .045, ease: "power2.out", clearProps: "transform,opacity,visibility" });
-    document.querySelectorAll(".summary-strip .num").forEach(function (el) {
-      var target = parseFloat(el.textContent);
-      if (!isFinite(target) || target <= 0) return;
+    if (!seen && cards.length) gsap.from(cards, { y: 10, autoAlpha: 0, duration: .38, stagger: .045, ease: "power2.out", clearProps: "transform,opacity,visibility" });
+    if (!seen) document.querySelectorAll(".summary-strip .num").forEach(function (el) {
+      var raw = el.textContent.trim();
+      if (!/^\d+$/.test(raw)) return; // compound values like "4 / 5" stay untouched
+      var target = parseInt(raw, 10);
+      if (target <= 0) return;
+      el.setAttribute("aria-label", raw);
       var obj = { v: 0 };
-      gsap.to(obj, { v: target, duration: .45, ease: "power1.out", onUpdate: function () { el.textContent = Math.round(obj.v); } });
+      gsap.to(obj, { v: target, duration: .45, ease: "power1.out",
+        onUpdate: function () { el.textContent = Math.round(obj.v); },
+        onComplete: function () { el.textContent = raw; el.removeAttribute("aria-label"); } });
     });
     var attn = document.querySelectorAll(".summary-strip .stat.attention,.banner");
     if (attn.length) gsap.fromTo(attn, { boxShadow: "0 0 0 0 rgba(214,158,46,.45)" }, { boxShadow: "0 0 0 6px rgba(214,158,46,0)", duration: .45, ease: "power1.out", clearProps: "boxShadow" });
