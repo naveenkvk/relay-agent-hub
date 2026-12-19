@@ -7,13 +7,23 @@ import { newId, newSecret, type AgentIdentity } from "./store.js";
 import { AGENT_ROLES, ALL_TOOLS, presetFor, type AgentPreset } from "./agent-presets.js";
 import { scanFields, secretKindLabel } from "./secrets.js";
 import {
+  TRIGGER_TYPES,
+  WakeDispatcher,
+  validateTriggerUrl,
+  type TriggerConfig,
+  type TriggerType,
+  type WakeFetchFn,
+  type WakeOutcome,
+  type WakeReason,
+} from "./wake-dispatcher.js";
+import {
   chunkDocument,
   cosineSimilarity,
   HttpEmbeddingProvider,
   type EmbeddingProvider,
 } from "./embeddings.js";
 
-export const PROTOCOL_VERSION = "0.11.0";
+export const PROTOCOL_VERSION = "0.12.0";
 
 /** KB paths are namespace/name: lowercase segments, at least one slash. */
 const KB_PATH_RE = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-_.]*)+$/;
@@ -410,6 +420,15 @@ export type RegistryAgentView = {
   setup_permissions: { accepted: string[]; declined: string[] } | null;
   retired_at: string | null;
   created_at: string;
+  /** Outbound trigger (Phase 11, W-10.1): owner-configured wake target.
+   *  The secret itself is never in this view — only whether one is set. */
+  trigger_type: TriggerType;
+  trigger_url: string | null;
+  has_trigger_secret: boolean;
+  trigger_enabled: boolean;
+  trigger_daily_cap: number | null;
+  trigger_last_fired_at: string | null;
+  trigger_last_result: string | null;
 }
 
 /** The W-1.9 dashboard data: what each agent can see, and what each doc has been exposed to. */
@@ -789,8 +808,21 @@ export class Hub {
       onBudgetCapReached?: (cap: AgentCapView) => void;
       /** Generic owner alert (Phase 7): pause violations, secret hits, low usage. */
       onOwnerAlert?: (title: string, body: string) => void;
+      /** Injectable outbound-trigger fetch (Phase 11, W-10.1); tests fake it. */
+      wakeFetchFn?: WakeFetchFn;
     } = {},
-  ) {}
+  ) {
+    this.wakeDispatcher = new WakeDispatcher({
+      loadConfig: (agentId) => this.loadTriggerConfig(agentId),
+      recordResult: (agentId, outcome, firedAt) => this.recordTriggerResult(agentId, outcome, firedAt),
+      audit: (agentId, action, detail) => this.audit(agentId, action, agentId, detail),
+      isPaused: async (agentId) => (await this.pauseState(agentId)).ownerPaused,
+      log,
+      fetchFn: hooks.wakeFetchFn,
+    });
+  }
+
+  private readonly wakeDispatcher: WakeDispatcher;
 
   private get approvalExpiryMs(): number {
     return this.cfg.approvalExpiryMs ?? 24 * 3_600_000;
@@ -963,7 +995,7 @@ export class Hub {
       });
     await this.audit("owner", paused ? "agent.paused" : "agent.resumed", id, {});
     this.postWebhook({ event: paused ? "agent.paused" : "agent.resumed", agent_id: id, at: now.toISOString() });
-    this.fireWake(id, paused ? "paused" : "resumed");
+    this.notifyAgent(id, paused ? "paused" : "resumed", paused ? "paused" : "resumed");
   }
 
   /** Owner-only: the pause-all kill switch. Individual pauses are untouched. */
@@ -971,7 +1003,7 @@ export class Hub {
     const settings = await this.setW4Settings({ pause_all: paused });
     await this.audit("owner", paused ? "agent.pause_all" : "agent.resume_all", "all", {});
     const rows = await this.db.select({ id: s.agents.id }).from(s.agents);
-    for (const r of rows) this.fireWake(r.id, paused ? "paused" : "resumed");
+    for (const r of rows) this.notifyAgent(r.id, paused ? "paused" : "resumed", paused ? "paused" : "resumed");
     return settings;
   }
 
@@ -1220,6 +1252,156 @@ export class Hub {
     }));
   }
 
+
+  // Outbound triggers (Phase 11, W-10.1/W-10.2). The owner configures
+  // an external trigger per agent on the agents page; the dispatcher
+  // (src/wake-dispatcher.ts) owns debounce/caps/signing/SSRF rules.
+  // The trigger secret is write-only: no view, export or API returns it.
+
+  private async loadTriggerConfig(agentId: string): Promise<TriggerConfig | null> {
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, agentId));
+    if (!row) return null;
+    return {
+      type: (TRIGGER_TYPES as readonly string[]).includes(row.triggerType)
+        ? (row.triggerType as TriggerType)
+        : "none",
+      url: row.triggerUrl,
+      secret: row.triggerSecret,
+      enabled: row.triggerEnabled && row.registryStatus !== "retired",
+      dailyCap: row.triggerDailyCap,
+      wakesToday: row.triggerWakesToday,
+      wakesDay: row.triggerWakesDay,
+      lastFiredAt: row.triggerLastFiredAt,
+    };
+  }
+
+  private async recordTriggerResult(agentId: string, outcome: WakeOutcome, firedAt: Date): Promise<void> {
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, agentId));
+    if (!row) return;
+    const today = firedAt.toISOString().slice(0, 10);
+    await this.db
+      .update(s.agents)
+      .set({
+        triggerLastFiredAt: firedAt,
+        triggerLastResult: outcome.result,
+        triggerWakesDay: today,
+        triggerWakesToday: row.triggerWakesDay === today ? row.triggerWakesToday + 1 : 1,
+      })
+      .where(eq(s.agents.id, agentId));
+  }
+
+  /**
+   * Owner-only: set/replace an agent's outbound trigger. A blank secret
+   * keeps the stored one (the UI never shows it, so edit forms submit
+   * blank); type "none" clears URL + secret and disables. Audit records
+   * the host only, never the secret or full URL path.
+   */
+  async setAgentTrigger(
+    agentId: string,
+    args: {
+      type: string;
+      url?: string;
+      secret?: string;
+      enabled?: boolean;
+      dailyCap?: number | null;
+    },
+  ): Promise<RegistryAgentView> {
+    const id = agentId.trim();
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, id));
+    if (!row) throw new HubError("agent_registry_invalid", `unknown agent: ${id}`);
+    if (!(TRIGGER_TYPES as readonly string[]).includes(args.type)) {
+      throw new HubError("wake_invalid", `trigger type must be one of ${TRIGGER_TYPES.join(", ")}`);
+    }
+    const type = args.type as TriggerType;
+    if (
+      args.dailyCap !== undefined &&
+      args.dailyCap !== null &&
+      (!Number.isInteger(args.dailyCap) || args.dailyCap < 1 || args.dailyCap > 10_000)
+    ) {
+      throw new HubError("wake_invalid", "trigger daily cap must be blank or 1..10000");
+    }
+    if (type === "none") {
+      await this.db
+        .update(s.agents)
+        .set({
+          triggerType: "none",
+          triggerUrl: null,
+          triggerSecret: null,
+          triggerEnabled: false,
+          triggerDailyCap: args.dailyCap !== undefined ? args.dailyCap : row.triggerDailyCap,
+        })
+        .where(eq(s.agents.id, id));
+      await this.audit("owner", "agent.trigger_cleared", id, {});
+      return (await this.getRegistryAgent(id))!;
+    }
+    const url = (args.url ?? row.triggerUrl ?? "").trim();
+    if (!url) throw new HubError("wake_invalid", "trigger URL is required");
+    let parsed: URL;
+    try {
+      parsed = validateTriggerUrl(url);
+    } catch (err) {
+      throw new HubError("wake_invalid", err instanceof Error ? err.message : String(err));
+    }
+    if (type === "claude_code_routine" && parsed.hostname !== "api.anthropic.com") {
+      throw new HubError(
+        "wake_invalid",
+        "a Claude Code routine trigger URL must be the api.anthropic.com fire URL from the routine's API trigger",
+      );
+    }
+    const secret = args.secret?.trim() ? args.secret.trim() : row.triggerSecret;
+    if (!secret || secret.length < 16) {
+      throw new HubError(
+        "wake_invalid",
+        type === "claude_code_routine"
+          ? "paste the routine's bearer token (shown once when the API trigger was created)"
+          : "trigger secret must be at least 16 characters",
+      );
+    }
+    const enabled = args.enabled !== undefined ? args.enabled : true;
+    await this.db
+      .update(s.agents)
+      .set({
+        triggerType: type,
+        triggerUrl: url,
+        triggerSecret: secret,
+        triggerEnabled: enabled,
+        triggerDailyCap: args.dailyCap !== undefined ? args.dailyCap : row.triggerDailyCap,
+      })
+      .where(eq(s.agents.id, id));
+    await this.audit("owner", "agent.trigger_updated", id, {
+      trigger_type: type,
+      trigger_host: parsed.host,
+      enabled,
+      daily_cap: args.dailyCap !== undefined ? args.dailyCap : row.triggerDailyCap,
+      secret_rotated: Boolean(args.secret?.trim()),
+    });
+    return (await this.getRegistryAgent(id))!;
+  }
+
+  /** Owner-only: fire the agent's trigger once, now, and report the outcome. */
+  async testFireTrigger(agentId: string): Promise<WakeOutcome> {
+    const id = agentId.trim();
+    const [row] = await this.db.select().from(s.agents).where(eq(s.agents.id, id));
+    if (!row) throw new HubError("agent_registry_invalid", `unknown agent: ${id}`);
+    return this.wakeDispatcher.testFire(id);
+  }
+
+  /**
+   * Notify an agent work arrived: the W-4.2 agent-registered wake
+   * webhook and the W-10.1 owner-configured trigger, both
+   * fire-and-forget. Reasons may differ (the webhook keeps its
+   * historical vocabulary).
+   */
+  private notifyAgent(
+    agentId: string,
+    wakeReason: string,
+    triggerReason: WakeReason,
+    detail: Record<string, unknown> = {},
+  ): void {
+    this.fireWake(agentId, wakeReason, detail);
+    this.wakeDispatcher.dispatch(agentId, triggerReason, detail);
+  }
+
   // Secret scanner gate (W-4.3): scan before anything is stored. The
   // rejection names the field and the kind — never the secret — and the
   // owner is told it happened (audit + webhook + push).
@@ -1342,7 +1524,7 @@ export class Hub {
     });
     const view = toView(row);
     this.fireWebhook("task.created", view);
-    this.fireWake(reviewer, "task_assigned", { task_id: row.id });
+    this.notifyAgent(reviewer, "task_assigned", "task_assigned", { task_id: row.id });
     return view;
   }
 
@@ -1373,7 +1555,7 @@ export class Hub {
           .set({ status: "open", updatedAt: new Date() })
           .where(and(eq(s.tasks.id, task.id), eq(s.tasks.status, "pending_approval")));
         await this.audit("relay", "task.handoff_approved", task.id, { approval_id: appr.id });
-        if (task.assigneeAgentId) this.fireWake(task.assigneeAgentId, "task_assigned", { task_id: task.id });
+        if (task.assigneeAgentId) this.notifyAgent(task.assigneeAgentId, "task_assigned", "task_assigned", { task_id: task.id });
       } else if (appr.status === "denied" || appr.status === "expired") {
         await this.db
           .update(s.tasks)
@@ -1415,7 +1597,7 @@ export class Hub {
       protocol_version: PROTOCOL_VERSION,
       excluded:
         "Credentials are never exported: OAuth clients/codes/tokens, agent bearer tokens, push subscription keys, wake secrets, " +
-        "and all environment secrets are omitted. Wake webhook URLs are included; their signing secrets are not.",
+        "and all environment secrets are omitted. Wake webhook and trigger URLs are included; their secrets are not.",
       agents: agents.map((a) => ({
         id: a.id,
         label: a.label,
@@ -1426,6 +1608,12 @@ export class Hub {
         trust_tier: a.trustTier,
         paused: a.paused,
         wake_webhook_url: a.wakeWebhookUrl,
+        trigger_type: a.triggerType,
+        trigger_url: a.triggerUrl,
+        trigger_enabled: a.triggerEnabled,
+        trigger_daily_cap: a.triggerDailyCap,
+        trigger_last_fired_at: iso(a.triggerLastFiredAt),
+        trigger_last_result: a.triggerLastResult,
         setup_protocol_version: a.setupProtocolVersion,
         setup_permissions: a.setupPermissions,
         capabilities: a.capabilities ?? [],
@@ -2075,7 +2263,7 @@ export class Hub {
     const view = toView(row);
     this.fireWebhook("task.created", view);
     if (row.status === "open" && row.assigneeAgentId && row.assigneeAgentId !== agent.agentId) {
-      this.fireWake(row.assigneeAgentId, "task_assigned", { task_id: row.id });
+      this.notifyAgent(row.assigneeAgentId, "task_assigned", "task_assigned", { task_id: row.id });
     }
     return view;
   }
@@ -2261,7 +2449,7 @@ export class Hub {
     // creator is owner-paused (the result still waits for its check-in).
     if (task.createdByAgentId !== agent.agentId && task.createdByAgentId !== "owner") {
       if (!(await this.pauseState(task.createdByAgentId)).ownerPaused) {
-        this.fireWake(task.createdByAgentId, "result_ready", { task_id: taskId });
+        this.notifyAgent(task.createdByAgentId, "result_ready", "result_ready", { task_id: taskId });
       }
     }
     return { ok: true, recorded_at: now.toISOString() };
@@ -2493,6 +2681,15 @@ export class Hub {
       setup_permissions: row.setupPermissions,
       retired_at: row.retiredAt?.toISOString() ?? null,
       created_at: row.createdAt.toISOString(),
+      trigger_type: (TRIGGER_TYPES as readonly string[]).includes(row.triggerType)
+        ? (row.triggerType as TriggerType)
+        : "none",
+      trigger_url: row.triggerUrl,
+      has_trigger_secret: Boolean(row.triggerSecret),
+      trigger_enabled: row.triggerEnabled,
+      trigger_daily_cap: row.triggerDailyCap,
+      trigger_last_fired_at: row.triggerLastFiredAt?.toISOString() ?? null,
+      trigger_last_result: row.triggerLastResult,
     };
   }
 
@@ -2760,6 +2957,10 @@ export class Hub {
           tokenHash: null,
           wakeWebhookUrl: null,
           wakeSecret: null,
+          triggerType: "none",
+          triggerUrl: null,
+          triggerSecret: null,
+          triggerEnabled: false,
         })
         .where(eq(s.agents.id, id));
     });
@@ -3118,7 +3319,7 @@ export class Hub {
     const view = toView(row);
     this.fireWebhook("task.created", view);
     if (assignee && assignee !== agent.agentId) {
-      this.fireWake(assignee, "task_assigned", { task_id: row.id });
+      this.notifyAgent(assignee, "task_assigned", "task_assigned", { task_id: row.id });
     }
     return view;
   }
@@ -3282,6 +3483,9 @@ export class Hub {
         action_hash: actionHash,
       });
       this.fireApprovalWebhook("approval.answered", view);
+      // W-10.1: an auto-approval is still an approval decision on the
+      // agent's payload — wake it via its outbound trigger.
+      this.wakeDispatcher.dispatch(agent.agentId, "approval_decided", { approval_id: view.id });
     } else {
       this.fireApprovalWebhook("approval.requested", view);
       this.hooks.onApprovalRequested?.(view);
@@ -3366,7 +3570,7 @@ export class Hub {
     // A decided hand-off approval opens/cancels its task (W-4.7), and
     // the asking agent is woken for its answer (W-4.2).
     await this.syncHandoffApprovals();
-    this.fireWake(view.agent_id, "answer_ready", { approval_id: view.id });
+    this.notifyAgent(view.agent_id, "answer_ready", "approval_decided", { approval_id: view.id });
     return view;
   }
 
@@ -3390,7 +3594,7 @@ export class Hub {
     if (updated.length === 0) return undefined;
     const view = approvalToView(updated[0]);
     this.fireApprovalWebhook("approval.answered", view);
-    this.fireWake(view.agent_id, "answer_ready", { approval_id: view.id });
+    this.notifyAgent(view.agent_id, "answer_ready", "answer_ready", { approval_id: view.id });
     return view;
   }
 

@@ -9,6 +9,7 @@ import { AuthGuard, clientIp, safeEqual } from "./auth-guard.js";
 import { Hub, PROTOCOL_VERSION, type AgentCapView, type RegistryAgentView, type AgentTrustView, type AgentWaitingView, type ApprovalRuleView, type ApprovalView, type KbProposalView, type ResultInboxEntry, type RosterEntry, type TrustDashboard, type TrustSettings, type W4Settings } from "./hub.js";
 import { SETUP_AGENTS, setupMessageFor, setupMessageForRegistry } from "./setup-messages.js";
 import { registerOwnerAgents } from "./owner-agents.js";
+import { tellItNowMessage as tellItNowText } from "./tell-it-now.js";
 import type { PushService } from "./push.js";
 
 /**
@@ -363,17 +364,9 @@ function trustDashboardSection(dash: TrustDashboard): string {
 
 // --- W-4 owner controls (Phase 7) ---
 
-/** The copy-ready "Tell it now" paste message for one agent (W-4.2). */
+/** The copy-ready "Tell it now" paste message for one agent (W-4.2/W-10.4). */
 export function tellItNowMessage(label: string, waiting: AgentWaitingView): string {
-  const bits: string[] = [];
-  if (waiting.open_tasks > 0) bits.push(`${waiting.open_tasks} task(s) assigned to you waiting`);
-  if (waiting.pending_answers > 0) bits.push(`${waiting.pending_answers} answer(s) from me waiting`);
-  const waitingText = bits.length > 0 ? `Relay has ${bits.join(" and ")}.` : "Nothing is assigned to you right now, but please check in so Relay knows you are current.";
-  return (
-    `Hi ${label} — please check in with Relay now: call Relay's check_in tool ` +
-    `(status "idle", or "working" if you are mid-task) and act on what it returns. ${waitingText} ` +
-    `Include your setup acknowledgement (protocol ${PROTOCOL_VERSION}) in the check-in.`
-  );
+  return tellItNowText(label, waiting, PROTOCOL_VERSION);
 }
 
 /**

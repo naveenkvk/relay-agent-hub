@@ -132,8 +132,8 @@ describe("chunking and cosine (pure helpers)", () => {
 });
 
 describe("hybrid kb_search (W-9)", () => {
-  it("speaks protocol 0.11.0", () => {
-    expect(PROTOCOL_VERSION).toBe("0.11.0");
+  it("speaks protocol 0.12.0", () => {
+    expect(PROTOCOL_VERSION).toBe("0.12.0");
   });
 
   it("finds a document by meaning when keyword search cannot", async () => {
