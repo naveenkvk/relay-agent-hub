@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type { RelayConfig } from "./config.js";
-import { Hub, HubError, PROTOCOL_VERSION, type RegistryAgentView } from "./hub.js";
+import { Hub, HubError, PROTOCOL_VERSION, type AgentWaitingView, type RegistryAgentView } from "./hub.js";
+import { tellItNowMessage } from "./tell-it-now.js";
 import { AGENT_PRESETS, AGENT_ROLES, ALL_TOOLS, presetFor, type AgentPreset } from "./agent-presets.js";
 import { setupMessageFor, setupMessageForRegistry } from "./setup-messages.js";
 import { COPY_SCRIPT, TIME_AND_REFRESH_SCRIPT, avatar, emptyState, esc, pageShell, timeTag } from "./ui.js";
@@ -100,7 +101,58 @@ ${
 </form>`;
 }
 
-function renderAgentsPage(agents: RegistryAgentView[], msg: string | null): string {
+
+/**
+ * Outbound trigger section (Phase 11, W-10.1/W-10.2): add/edit/test-fire/
+ * disable the owner-configured wake trigger for one agent. The secret
+ * field is write-only — rendered empty with a "set" hint, never with
+ * its value — and a blank submit keeps the stored secret.
+ */
+function triggerSection(a: RegistryAgentView): string {
+  const typeOptions = [
+    ["none", "None — polling / Tell-it-now only"],
+    ["webhook", "Webhook — signed POST to my URL"],
+    ["claude_code_routine", "Claude Code routine — API trigger"],
+  ]
+    .map(([v, label]) => `<option value="${v}"${a.trigger_type === v ? " selected" : ""}>${label}</option>`)
+    .join("");
+  const last = a.trigger_last_fired_at
+    ? `<span class="meta">last wake ${timeTag(a.trigger_last_fired_at)} — ${esc(a.trigger_last_result ?? "")}</span>`
+    : `<span class="meta">never fired</span>`;
+  const state =
+    a.trigger_type === "none"
+      ? `<span class="badge">no trigger</span>`
+      : `<span class="badge${a.trigger_enabled ? " ok" : " risk"}">${esc(a.trigger_type)} ${a.trigger_enabled ? "on" : "off"}</span>`;
+  return `<details><summary>Wake trigger (W-10)</summary>
+<p>${state} ${last}</p>
+<form method="post" action="/owner/agents/${esc(a.agent_id)}/trigger">
+<label>Trigger type<br><select name="trigger_type">${typeOptions}</select></label>
+<label>Trigger URL (https; for a routine, the api.anthropic.com fire URL)<br>
+<input type="text" name="trigger_url" value="${esc(a.trigger_url ?? "")}" autocomplete="off" spellcheck="false"></label>
+<label>Secret ${a.has_trigger_secret ? "(set — leave blank to keep, paste to rotate)" : "(webhook signing secret, or the routine bearer token)"}<br>
+<input type="password" name="trigger_secret" value="" autocomplete="new-password" spellcheck="false"></label>
+<label>Daily wake cap (blank = no cap; 1 wake / 2 min always applies)<br>
+<input type="text" name="trigger_daily_cap" inputmode="numeric" value="${a.trigger_daily_cap ?? ""}"></label>
+<label class="opt"><input type="checkbox" name="trigger_enabled" value="1"${a.trigger_enabled ? " checked" : ""}> Enabled</label>
+<div class="btn-row"><button type="submit" class="primary small">Save trigger</button></div>
+</form>
+<form method="post" action="/owner/agents/${esc(a.agent_id)}/trigger/test">
+<button type="submit" class="small ghost">Test-fire now</button>
+<span class="meta">Starts a real run on the target platform.</span></form>
+</details>`;
+}
+
+/** Tell-it-now (W-10.4): copy-ready paste message with pending counts. */
+function tellItNowSection(a: RegistryAgentView, waiting: AgentWaitingView, index: number): string {
+  const id = `agents-tell-${index}`;
+  return `<details><summary>Tell it now</summary>
+<span class="meta">${waiting.open_tasks} open task(s) · ${waiting.pending_answers} answer(s) waiting</span>
+<div class="copy-block"><textarea id="${id}" rows="4" readonly>${esc(tellItNowMessage(a.label, waiting, PROTOCOL_VERSION))}</textarea>
+<button type="button" class="small copy-btn" onclick="copyText('${id}', this)">Copy</button></div></details>`;
+}
+
+function renderAgentsPage(agents: RegistryAgentView[], msg: string | null, waiting: AgentWaitingView[] = []): string {
+  const waitingById = new Map(waiting.map((w) => [w.agent_id, w]));
   const tiles = AGENT_PRESETS.map(
     (p) =>
       `<a class="tile" href="/owner/agents/new?preset=${esc(p.type)}">` +
@@ -109,7 +161,7 @@ function renderAgentsPage(agents: RegistryAgentView[], msg: string | null): stri
       `<span class="tile-meta"><span class="badge">${esc(p.transport)}</span><span class="badge">${esc(p.authMethod)}</span><span class="badge">tier ${p.trustTier}</span><span class="badge">${esc(p.role)}</span></span></a>`,
   ).join("");
   const rows = agents
-    .map((a) => {
+    .map((a, i) => {
       const setup =
         a.setup_protocol_version == null
           ? "setup not reported"
@@ -132,7 +184,8 @@ function renderAgentsPage(agents: RegistryAgentView[], msg: string | null): stri
 ${esc(a.transport ?? "—")} · ${esc(a.auth_method ?? "—")}${a.has_bearer_token ? " · token set" : ""}<br>
 tools: ${a.tool_permissions ? esc(a.tool_permissions.join(", ")) : "unrestricted"}</span></td>
 <td>${actions}
-<details><summary>Edit</summary>${agentFieldsForm({ action: `/owner/agents/${a.agent_id}/edit`, submitLabel: "Save changes", agent: a })}</details></td>
+<details><summary>Edit</summary>${agentFieldsForm({ action: `/owner/agents/${a.agent_id}/edit`, submitLabel: "Save changes", agent: a })}</details>
+${a.registry_status === "retired" ? "" : triggerSection(a) + tellItNowSection(a, waitingById.get(a.agent_id) ?? { agent_id: a.agent_id, label: a.label, open_tasks: 0, pending_answers: 0 }, i)}</td>
 </tr>`;
     })
     .join("");
@@ -228,7 +281,8 @@ export function registerOwnerAgents(app: FastifyInstance, cfg: RelayConfig, hub:
   app.get("/owner/agents", async (req, reply) => {
     const q = req.query as { msg?: string };
     const agents = await hub.listRegistryAgents();
-    return reply.type("text/html").send(renderAgentsPage(agents, q.msg ?? null));
+    const waiting = await hub.agentWaitingCounts();
+    return reply.type("text/html").send(renderAgentsPage(agents, q.msg ?? null, waiting));
   });
 
   app.get("/owner/agents/new", async (req, reply) => {
@@ -286,6 +340,40 @@ export function registerOwnerAgents(app: FastifyInstance, cfg: RelayConfig, hub:
       await hub.updateRegistryAgent(id, parseFields(b));
     } catch (err) {
       msg = `Could not save ${id}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    return reply.status(303).header("Location", `/owner/agents?msg=${encodeURIComponent(msg)}`).send();
+  });
+
+
+  app.post("/owner/agents/:id/trigger", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const b = (req.body ?? {}) as FormBody;
+    const capRaw = typeof b.trigger_daily_cap === "string" ? b.trigger_daily_cap.trim() : "";
+    let msg = `Saved wake trigger for ${id}.`;
+    try {
+      await hub.setAgentTrigger(id, {
+        type: typeof b.trigger_type === "string" ? b.trigger_type : "none",
+        url: typeof b.trigger_url === "string" ? b.trigger_url : undefined,
+        secret: typeof b.trigger_secret === "string" ? b.trigger_secret : undefined,
+        enabled: b.trigger_enabled === "1",
+        dailyCap: capRaw === "" ? null : Number(capRaw),
+      });
+    } catch (err) {
+      msg = `Could not save trigger for ${id}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    return reply.status(303).header("Location", `/owner/agents?msg=${encodeURIComponent(msg)}`).send();
+  });
+
+  app.post("/owner/agents/:id/trigger/test", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    let msg: string;
+    try {
+      const outcome = await hub.testFireTrigger(id);
+      msg = outcome.ok
+        ? `Test wake for ${id} delivered (${outcome.result}).`
+        : `Test wake for ${id} failed: ${outcome.result}.`;
+    } catch (err) {
+      msg = `Test wake for ${id} failed: ${err instanceof Error ? err.message : String(err)}`;
     }
     return reply.status(303).header("Location", `/owner/agents?msg=${encodeURIComponent(msg)}`).send();
   });

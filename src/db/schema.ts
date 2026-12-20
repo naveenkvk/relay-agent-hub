@@ -27,7 +27,10 @@ import { bigint, boolean, check, customType, doublePrecision, index, integer, js
  * Phase 10 (W-9) adds kb_chunks: embedded document chunks for semantic
  * KB search, vectors as plain JSONB (no pgvector — the stock
  * postgres:16-alpine image does not ship it, and in-app cosine is
- * plenty at personal-KB scale).
+ * plenty at personal-KB scale). Phase 11 (W-10) adds the owner-
+ * configured outbound trigger on agents: Relay POSTs to an external
+ * platform trigger (generic webhook or Claude Code routine) when work
+ * arrives, so pickup latency is seconds instead of a polling interval.
  */
 
 export const agents = pgTable("agents", {
@@ -67,6 +70,27 @@ export const agents = pgTable("agents", {
    */
   wakeWebhookUrl: text("wake_webhook_url"),
   wakeSecret: text("wake_secret"),
+  /**
+   * Outbound trigger (Phase 11, W-10.1): owner-configured external
+   * trigger Relay fires when work arrives for this agent.
+   * `triggerType`: none | webhook | claude_code_routine. The secret
+   * (webhook signing secret, or the routine's bearer token) is a
+   * credential stored like `wakeSecret`: never rendered, exported, or
+   * returned to any agent or API — views expose only `has_trigger_secret`.
+   * `triggerDailyCap` is the owner-set wakes/day ceiling (null = none);
+   * `triggerWakesToday`/`triggerWakesDay` (UTC date) enforce it across
+   * restarts. `triggerLastFiredAt`/`triggerLastResult` feed the owner
+   * page's last-wake line.
+   */
+  triggerType: text("trigger_type").notNull().default("none"),
+  triggerUrl: text("trigger_url"),
+  triggerSecret: text("trigger_secret"),
+  triggerEnabled: boolean("trigger_enabled").notNull().default(false),
+  triggerDailyCap: integer("trigger_daily_cap"),
+  triggerWakesToday: integer("trigger_wakes_today").notNull().default(0),
+  triggerWakesDay: text("trigger_wakes_day"),
+  triggerLastFiredAt: timestamp("trigger_last_fired_at", { withTimezone: true }),
+  triggerLastResult: text("trigger_last_result"),
   /**
    * Setup acknowledgement (Phase 7, W-4.5): the setup-message protocol
    * version this agent last reported adopting at check-in, and the
